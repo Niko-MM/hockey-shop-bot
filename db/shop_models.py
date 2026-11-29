@@ -1,0 +1,243 @@
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class ShopBase(DeclarativeBase):
+    """Общая основа таблиц магазина. К демо-боту и bot.db не относится."""
+
+
+class ReservationStatus(str, Enum):
+    """Жизнь брони: ждёт оплату, продано, отмена."""
+
+    WAITING = "waiting"
+    SOLD = "sold"
+    CANCELLED = "cancelled"
+
+
+class ShopCity(ShopBase):
+    """Точка продажи. Сейчас будет одна, вторая добавляется новой строкой."""
+
+    __tablename__ = "cities"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+
+    batches: Mapped[list["ShopBatch"]] = relationship(back_populates="city")
+
+
+class Brand(ShopBase):
+    """Фирма: CCM, Bauer, True. Общая для всех категорий."""
+
+    __tablename__ = "brands"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+
+    models: Mapped[list["ProductModel"]] = relationship(back_populates="brand")
+
+
+class Category(ShopBase):
+    """Тип товара: клюшки, перчатки, шлемы. position задаёт порядок кнопок."""
+
+    __tablename__ = "categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    attributes: Mapped[list["CategoryAttribute"]] = relationship(
+        back_populates="category",
+        order_by="CategoryAttribute.position",
+    )
+    models: Mapped[list["ProductModel"]] = relationship(back_populates="category")
+
+
+class CategoryAttribute(ShopBase):
+    """Вопрос, который делит остаток внутри категории: флекс, размер, цвет."""
+
+    __tablename__ = "category_attributes"
+    __table_args__ = (UniqueConstraint("category_id", "name", name="uq_attribute_per_category"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    category: Mapped[Category] = relationship(back_populates="attributes")
+    values: Mapped[list["AttributeValue"]] = relationship(back_populates="attribute")
+
+
+class AttributeValue(ShopBase):
+    """Конкретный ответ на вопрос категории: флекс 70, размер M. Владелец добавляет сам."""
+
+    __tablename__ = "attribute_values"
+    __table_args__ = (UniqueConstraint("attribute_id", "value", name="uq_value_per_attribute"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attribute_id: Mapped[int] = mapped_column(ForeignKey("category_attributes.id"), nullable=False)
+    value: Mapped[str] = mapped_column(String(100), nullable=False)
+
+    attribute: Mapped[CategoryAttribute] = relationship(back_populates="values")
+
+
+class ProductModel(ShopBase):
+    """Модель внутри фирмы и категории. photo_file_id — снимок, который прислал владелец."""
+
+    __tablename__ = "models"
+    __table_args__ = (
+        UniqueConstraint("category_id", "brand_id", "name", name="uq_model_per_brand"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"), nullable=False)
+    brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    photo_file_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    category: Mapped[Category] = relationship(back_populates="models")
+    brand: Mapped[Brand] = relationship(back_populates="models")
+    variants: Mapped[list["Variant"]] = relationship(back_populates="model")
+
+
+class Variant(ShopBase):
+    """Одна покупаемая комбинация: клюшка 70 / загиб 28 / красный. signature не даёт создать её дважды."""
+
+    __tablename__ = "variants"
+    __table_args__ = (UniqueConstraint("model_id", "signature", name="uq_variant_signature"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
+    signature: Mapped[str] = mapped_column(String(400), nullable=False, default="")
+
+    model: Mapped[ProductModel] = relationship(back_populates="variants")
+    values: Mapped[list["VariantValue"]] = relationship(back_populates="variant")
+    batches: Mapped[list["ShopBatch"]] = relationship(back_populates="variant")
+
+
+class VariantValue(ShopBase):
+    """Одно поле комбинации: у этой клюшки флекс именно 70."""
+
+    __tablename__ = "variant_values"
+    __table_args__ = (UniqueConstraint("variant_id", "attribute_id", name="uq_one_value_per_attribute"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    variant_id: Mapped[int] = mapped_column(ForeignKey("variants.id"), nullable=False)
+    attribute_id: Mapped[int] = mapped_column(ForeignKey("category_attributes.id"), nullable=False)
+    value_id: Mapped[int] = mapped_column(ForeignKey("attribute_values.id"), nullable=False)
+
+    variant: Mapped[Variant] = relationship(back_populates="values")
+    attribute: Mapped[CategoryAttribute] = relationship()
+    value: Mapped[AttributeValue] = relationship()
+
+
+class ShopBatch(ShopBase):
+    """Партия на точке: сколько пришло, сколько лежит, по какой цене продаём."""
+
+    __tablename__ = "batches"
+    __table_args__ = (
+        CheckConstraint("quantity_in > 0", name="ck_shop_batch_quantity_in_positive"),
+        CheckConstraint("remaining_quantity >= 0", name="ck_shop_batch_remaining_non_negative"),
+        CheckConstraint(
+            "remaining_quantity <= quantity_in",
+            name="ck_shop_batch_remaining_not_above_in",
+        ),
+        CheckConstraint("sell_price >= 0", name="ck_shop_batch_sell_price_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    variant_id: Mapped[int] = mapped_column(ForeignKey("variants.id"), nullable=False)
+    city_id: Mapped[int] = mapped_column(ForeignKey("cities.id"), nullable=False)
+    sell_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    quantity_in: Mapped[int] = mapped_column(Integer, nullable=False)
+    remaining_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    variant: Mapped[Variant] = relationship(back_populates="batches")
+    city: Mapped[ShopCity] = relationship(back_populates="batches")
+    reservations: Mapped[list["ShopReservation"]] = relationship(back_populates="batch")
+
+
+class Customer(ShopBase):
+    """Покупатель. Узнаём по telegram_id, когда он нажал /start."""
+
+    __tablename__ = "customers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+    reservations: Mapped[list["ShopReservation"]] = relationship(back_populates="customer")
+
+
+class ShopReservation(ShopBase):
+    """Бронь. unit_price фиксирует цену на момент брони. admin_chat_id и admin_message_id — карточка у админов."""
+
+    __tablename__ = "reservations"
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="ck_shop_reservation_quantity_positive"),
+        CheckConstraint("unit_price >= 0", name="ck_shop_reservation_price_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    status: Mapped[ReservationStatus] = mapped_column(String(20), nullable=False)
+    admin_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    admin_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    batch: Mapped[ShopBatch] = relationship(back_populates="reservations")
+    customer: Mapped[Customer] = relationship(back_populates="reservations")
+    notices: Mapped[list["ReservationNotice"]] = relationship(back_populates="reservation")
+
+
+class DirectTopic(ShopBase):
+    """Чат «Сообщение» покупателя с каналом. topic_id нужен, чтобы положить туда чек."""
+
+    __tablename__ = "direct_topics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    topic_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ReservationNotice(ShopBase):
+    """Куда ушла карточка брони: чек покупателю или кнопки админу."""
+
+    __tablename__ = "reservation_notices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reservation_id: Mapped[int] = mapped_column(ForeignKey("reservations.id"), nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    with_buttons: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    reservation: Mapped[ShopReservation] = relationship(back_populates="notices")

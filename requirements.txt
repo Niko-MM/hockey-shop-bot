@@ -1,0 +1,7 @@
+aiogram==3.22.0
+SQLAlchemy==2.0.43
+aiosqlite==0.21.0
+greenlet==3.2.4
+python-dotenv==1.1.1
+pydantic-settings==2.10.1
+matplotlib==3.10.1
