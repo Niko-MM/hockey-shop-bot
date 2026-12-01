@@ -3,26 +3,38 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
-from keyboards.menu import main_menu
+from config import settings
+from keyboards.menu import SWITCH_TEXT, buyer_menu, main_menu
 
 router = Router()
 
 
+def _is_admin(message: Message) -> bool:
+    user = message.from_user
+    return user is not None and settings.is_admin(user.id)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    await message.answer(
-        "Учёт клюшек. Продажа, поступление, наличие и финансы — кнопки внизу.",
-        reply_markup=main_menu(),
-    )
+    if _is_admin(message):
+        await message.answer(SWITCH_TEXT, reply_markup=main_menu())
+        return
+    await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Отменил.", reply_markup=main_menu())
+    if _is_admin(message):
+        await message.answer("Отменил.", reply_markup=main_menu())
+        return
+    await message.answer("Отменил.", reply_markup=buyer_menu())
 
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Админка. Кнопки внизу.", reply_markup=main_menu())
+    if not _is_admin(message):
+        await message.answer("Нет доступа.", reply_markup=buyer_menu())
+        return
+    await message.answer(SWITCH_TEXT, reply_markup=main_menu())

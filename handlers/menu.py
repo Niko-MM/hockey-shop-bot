@@ -2,8 +2,9 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from config import settings
 from keyboards.callbacks import NavCB
-from keyboards.menu import BTN_SERVICE
+from keyboards.menu import BTN_SERVICE, buyer_menu
 from keyboards.service import manage_menu, service_menu
 
 router = Router()
@@ -11,6 +12,10 @@ router = Router()
 
 @router.message(F.text == BTN_SERVICE)
 async def open_service(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if user is None or not settings.is_admin(user.id):
+        await message.answer("Нет доступа.", reply_markup=buyer_menu())
+        return
     await state.clear()
     await message.answer("Сервис", reply_markup=service_menu())
 

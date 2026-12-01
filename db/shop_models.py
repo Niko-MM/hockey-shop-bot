@@ -218,6 +218,51 @@ class ShopReservation(ShopBase):
     notices: Mapped[list["ReservationNotice"]] = relationship(back_populates="reservation")
 
 
+class UsedStickStatus(str, Enum):
+    """Колода, бронь или продажа одной б/у клюшки."""
+
+    AVAILABLE = "available"
+    RESERVED = "reserved"
+    SOLD = "sold"
+    WRITTEN_OFF = "written_off"
+
+
+class UsedStick(ShopBase):
+    """Одна отремонтированная клюшка. Не партия и не модель каталога."""
+
+    __tablename__ = "used_sticks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    grip: Mapped[str] = mapped_column(String(20), nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    photos: Mapped[list["UsedPhoto"]] = relationship(
+        back_populates="stick",
+        order_by="UsedPhoto.position",
+    )
+
+
+class UsedPhoto(ShopBase):
+    """Снимок б/у клюшки. position задаёт порядок в колонке фото."""
+
+    __tablename__ = "used_photos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stick_id: Mapped[int] = mapped_column(ForeignKey("used_sticks.id"), nullable=False)
+    file_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    stick: Mapped[UsedStick] = relationship(back_populates="photos")
+
+
 class DirectTopic(ShopBase):
     """Чат «Сообщение» покупателя с каналом. topic_id нужен, чтобы положить туда чек."""
 

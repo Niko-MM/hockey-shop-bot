@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     db_path: str = str(PROJECT_ROOT / "data" / "bot.db")
     income_sheet_url: str = ""
     admin_chat: str = ""
+    seller_chat: str = ""
 
     @field_validator("admin_ids", mode="before")
     @classmethod

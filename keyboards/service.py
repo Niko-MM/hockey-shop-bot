@@ -4,15 +4,14 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from db.models import ColorOption, CurveOption, FlexOption, GripOption, Seller, StickModel
-from keyboards.callbacks import ManageCB, NavCB
+from keyboards.callbacks import ManageCB, NavCB, ShopCB
 
 
 def service_menu() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="Финансы", callback_data=NavCB(to="accounting").pack())
+    builder.button(text="Журнал поступления", callback_data=NavCB(to="income_journal").pack())
+    builder.button(text="Журнал б/у", callback_data=ShopCB(action="uj").pack())
     builder.button(text="Списать", callback_data=NavCB(to="writeoff").pack())
-    builder.button(text="Номенклатура", callback_data=NavCB(to="manage").pack())
-    builder.button(text="Журнал", callback_data=NavCB(to="edits").pack())
     builder.adjust(1)
     return builder.as_markup()
 

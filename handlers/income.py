@@ -17,7 +17,7 @@ from keyboards.income import (
     sheet_error_keyboard,
     sheet_preview_keyboard,
 )
-from keyboards.menu import BTN_INCOME, BTN_SALE, BTN_SERVICE, BTN_STOCK
+from keyboards.menu import BTN_INCOME, BTN_SALE, BTN_SERVICE, BTN_STOCK, BTN_USED_JOURNAL, buyer_menu
 from repositories import batches as batches_repo
 from repositories import catalog
 from repositories import sheet_income as sheet_repo
@@ -26,7 +26,7 @@ from utils.money import format_money, parse_money
 
 router = Router()
 
-MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
+MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE, BTN_USED_JOURNAL}
 
 NEXT_STEP = {
     "city": "model",
@@ -316,11 +316,52 @@ async def _show_step(
         await _remember_prompt(state, sent)
 
 
+def _income_menu() -> InlineKeyboardMarkup:
+    builder_buttons = [
+        InlineKeyboardButton(
+            text="Из таблицы",
+            callback_data=IncomeCB(action="gate", step="sheet").pack(),
+        ),
+        InlineKeyboardButton(
+            text="Подержанная клюшка",
+            callback_data=IncomeCB(action="gate", step="used").pack(),
+        ),
+    ]
+    markup = InlineKeyboardMarkup(inline_keyboard=[[button] for button in builder_buttons])
+    return markup
+
+
 @router.message(F.text == BTN_INCOME)
-async def open_income(message: Message, state: FSMContext, session: AsyncSession) -> None:
+async def open_income(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if user is None or not settings.is_admin(user.id):
+        await message.answer("Нет доступа.", reply_markup=buyer_menu())
+        return
     await _delete_prompt(message.bot, state)
     await state.clear()
-    await _show_step(session, state, "city", message=message)
+    await message.answer("Поступление", reply_markup=_income_menu())
+
+
+@router.callback_query(IncomeCB.filter(F.action == "gate"))
+async def income_gate(
+    callback: CallbackQuery,
+    callback_data: IncomeCB,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    message = _callback_message(callback)
+    if message is None:
+        await callback.answer()
+        return
+    if callback_data.step == "used":
+        await callback.answer()
+        from handlers.used import begin_used
+
+        await begin_used(message, state)
+        return
+    await state.update_data(sheet_only=True)
+    await callback.answer()
+    await _show_step(session, state, "city", callback=callback)
 
 
 @router.callback_query(IncomeCB.filter(F.action == "cancel"))
@@ -369,6 +410,9 @@ async def pick_income(
         data.pop(stale, None)
     data[key] = callback_data.item_id
     await state.set_data(data)
+    if callback_data.step == "city" and data.get("sheet_only"):
+        await parse_sheet(callback, session, state)
+        return
     nxt = NEXT_STEP.get(callback_data.step)
     if nxt is None:
         await callback.answer()

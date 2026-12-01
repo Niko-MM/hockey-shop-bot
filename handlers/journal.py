@@ -25,6 +25,7 @@ router = Router()
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 TELEGRAM_TEXT_LIMIT = 3500
+INCOME_KINDS = frozenset({"income", "income_pack"})
 
 
 def _callback_message(callback: CallbackQuery) -> Message | None:
@@ -91,6 +92,18 @@ def _period_from_data(data: dict) -> tuple[date, date] | None:
     return date.fromisoformat(raw_start), date.fromisoformat(raw_end)
 
 
+def _journal_name(data: dict) -> str:
+    if data.get("journal_scope") == "income":
+        return "Журнал поступления"
+    return "Журнал"
+
+
+def _journal_kinds(data: dict) -> frozenset[str] | None:
+    if data.get("journal_scope") == "income":
+        return INCOME_KINDS
+    return None
+
+
 async def _show_recent(
     session: AsyncSession,
     state: FSMContext,
@@ -98,9 +111,11 @@ async def _show_recent(
     callback: CallbackQuery | None = None,
     notice: str = "",
 ) -> None:
+    data = await state.get_data()
+    name = _journal_name(data)
     await state.update_data(journal_start=None, journal_end=None, journal_page=0)
-    entries = await journal_repo.list_entries(session)
-    title = "Журнал пуст." if not entries else "Журнал"
+    entries = await journal_repo.list_entries(session, kinds=_journal_kinds(data))
+    title = f"{name} пуст." if not entries else name
     text = f"{notice}\n\n{title}" if notice else title
     markup = journal_list_keyboard(entries)
     target = _callback_message(callback) if callback else None
@@ -118,7 +133,14 @@ async def _show_period(
     callback: CallbackQuery | None = None,
     notice: str = "",
 ) -> None:
-    entries, total = await journal_repo.list_period(session, start, end, page=page)
+    data = await state.get_data()
+    entries, total = await journal_repo.list_period(
+        session,
+        start,
+        end,
+        page=page,
+        kinds=_journal_kinds(data),
+    )
     pages = max(1, (total + JOURNAL_LIMIT - 1) // JOURNAL_LIMIT)
     if total:
         page = min(max(page, 0), pages - 1)
@@ -127,7 +149,7 @@ async def _show_period(
         journal_end=end.isoformat(),
         journal_page=page,
     )
-    header = f"Журнал · {format_range(start, end)}"
+    header = f"{_journal_name(data)} · {format_range(start, end)}"
     if total > JOURNAL_LIMIT:
         header = f"{header} · {page + 1}/{pages}"
     if total == 0:
@@ -157,6 +179,18 @@ async def _show_current(
     page = data.get("journal_page")
     page_n = page if isinstance(page, int) else 0
     await _show_period(session, state, start, end, page=page_n, callback=callback, notice=notice)
+
+
+@router.callback_query(NavCB.filter(F.to == "income_journal"))
+async def open_income_journal(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+    await state.update_data(journal_scope="income")
+    await callback.answer()
+    await _show_recent(session, state, callback=callback)
 
 
 @router.callback_query(NavCB.filter(F.to == "edits"))

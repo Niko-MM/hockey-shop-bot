@@ -2,11 +2,11 @@
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import Batch, City, ColorOption, CurveOption, FlexOption, GripOption, StickModel
-from keyboards.callbacks import NavCB, WriteoffCB
+from keyboards.callbacks import NavCB, ShopCB, WriteoffCB
 from keyboards.menu import BTN_INCOME, BTN_SALE, BTN_SERVICE, BTN_STOCK
 from keyboards.service import service_menu
 from keyboards.writeoff import choice_keyboard, confirm_keyboard, qty_keyboard
@@ -429,8 +429,30 @@ async def _show_step(
         await _remember_prompt(state, sent)
 
 
+def _writeoff_gate() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Со склада", callback_data=NavCB(to="writeoff_stock").pack())],
+            [InlineKeyboardButton(text="Б/у по номеру", callback_data=ShopCB(action="woff").pack())],
+        ]
+    )
+
+
 @router.callback_query(NavCB.filter(F.to == "writeoff"))
-async def open_writeoff(callback: CallbackQuery, session: AsyncSession, state: FSMContext) -> None:
+async def open_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer()
+    message = _callback_message(callback)
+    if message:
+        await message.edit_text("Списать", reply_markup=_writeoff_gate())
+
+
+@router.callback_query(NavCB.filter(F.to == "writeoff_stock"))
+async def open_stock_writeoff(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
     await state.clear()
     await callback.answer()
     await _show_step(session, state, "city", callback=callback)

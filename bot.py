@@ -17,6 +17,7 @@ from handlers.menu import router as menu_router
 from handlers.sale import router as sale_router
 from handlers.shop import router as shop_router
 from handlers.stock import router as stock_router
+from handlers.used import router as used_router
 from handlers.writeoff import router as writeoff_router
 from middlewares.db import DbSessionMiddleware
 from utils.admin_notice import (
@@ -40,6 +41,7 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.update.middleware(DbSessionMiddleware())
     dp.include_router(common_router)
+    dp.include_router(used_router)
     dp.include_router(shop_router)
     dp.include_router(management_router)
     dp.include_router(cash_router)

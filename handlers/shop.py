@@ -2,13 +2,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import quote
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +31,7 @@ from db.shop_models import (
     VariantValue,
 )
 from keyboards.callbacks import ShopCB
-from keyboards.menu import BTN_ACCESSORIES, BTN_AS_BUYER, BTN_GEAR, BTN_STICKS, buyer_menu
+from keyboards.menu import BTN_ACCESSORIES, BTN_AS_BUYER, BTN_GEAR, BTN_STICKS, SWITCH_TEXT, buyer_menu
 from keyboards.shop import (
     gear_keyboard,
     gear_step_keyboard,
@@ -397,15 +398,20 @@ async def _show_offer(callback: CallbackQuery, state: FSMContext, rows: list[Sti
     lines = _choice_lines(item)
     lines.append(format_money(_order_sum(rows, qty)))
     card = "\n".join(lines)
+    user = callback.from_user
+    buyer = user.full_name if user is not None and user.full_name else "Покупатель"
+    nick = f"@{user.username}" if user is not None and user.username else "не указан"
     reserve_text = (
-        f"✅ Забронировал {qty} {_stick_word(qty)}\n\n"
-        f"{card}\n\n"
-        "Бронь отправил в чат канала. Админ напишет там по оплате."
+        f"Здравствуйте! Хочу забронировать {qty} {_stick_word(qty)}.\n\n"
+        f"{card}\n"
+        f"Количество: {qty}\n"
+        f"Покупатель: {buyer}\n"
+        f"Ник: {nick}"
     )
     await state.update_data(can_reserve=True, qty=qty, reserve_text=reserve_text)
     await _edit(
         callback,
-        f"{card}\n\n{qty} шт",
+        f"{card}\n\nКоличество: {qty}",
         shop_keyboard([], "curve", back=True, reserve=True),
     )
 
@@ -423,18 +429,19 @@ async def _rows_for(session: AsyncSession, data: dict, *, flex: bool = False) ->
     )
 
 
+_CLOSED = "⏳ Раздел в разработке"
+
+
+@router.message(F.text.in_({BTN_STICKS, BTN_GEAR, BTN_ACCESSORIES}))
+async def closed_section(message: Message) -> None:
+    await message.answer(_CLOSED, reply_markup=buyer_menu())
+
+
 @router.message(Command("shop"))
-@router.message(F.text == BTN_STICKS)
-async def open_shop(message: Message, state: FSMContext) -> None:
-    await state.set_data({})
-    async with shop_session_maker() as session:
-        await _show_brands(message, session, state)
-
-
 @router.message(F.text == BTN_AS_BUYER)
 async def open_buyer_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Меню покупателя.", reply_markup=buyer_menu())
+    await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
 
 
 @router.callback_query(ShopCB.filter(F.action == "noop"))
@@ -625,11 +632,39 @@ async def _channel_lines(session: AsyncSession, reservation: ShopReservation) ->
     return lines
 
 
-def _notice_text(lines: list[str], quantity: int, total: Decimal, *, name: str | None) -> str:
-    tail = f"{quantity} шт · {format_money(total)}"
-    if name:
-        return "\n".join(["Бронь", name, *lines, tail])
-    return "\n".join(["Чек", *lines, tail])
+def _seller_keyboard(text: str) -> InlineKeyboardMarkup | None:
+    nick = settings.seller_chat.strip().lstrip("@")
+    if not nick:
+        return None
+    url = f"https://t.me/{nick}?text={quote(text)}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Написать продавцу", url=url)]]
+    )
+
+
+def _notice_text(
+    lines: list[str],
+    quantity: int,
+    total: Decimal,
+    *,
+    buyer: str,
+    nick: str,
+) -> str:
+    tail = f"Количество: {quantity}"
+    if total > 0:
+        tail = f"{tail}\nСумма: {format_money(total)}"
+    return "\n".join(
+        [
+            "Новая бронь",
+            "",
+            f"Покупатель: {buyer}",
+            f"Ник: {nick}",
+            "",
+            *lines,
+            "",
+            tail,
+        ]
+    )
 
 
 async def _remember_notice(
@@ -663,26 +698,10 @@ async def _notify_channel(
     lines = await _channel_lines(session, head)
     quantity = sum(item.quantity for item in created)
     total = sum((item.unit_price * item.quantity for item in created), Decimal("0"))
-    if customer is not None:
-        topic = await session.scalar(
-            select(DirectTopic).where(DirectTopic.telegram_id == customer.telegram_id)
-        )
-        if topic is not None:
-            receipt = await bot.send_message(
-                topic.chat_id,
-                _notice_text(lines, quantity, total, name=None),
-                direct_messages_topic_id=topic.topic_id,
-            )
-            await _remember_notice(
-                session,
-                created,
-                receipt.chat.id,
-                receipt.message_id,
-                with_buttons=False,
-            )
     admins = await bot.get_chat_administrators(settings.admin_chat)
-    name = customer.name if customer is not None else "Покупатель"
-    card = _notice_text(lines, quantity, total, name=name)
+    buyer = customer.name if customer is not None else "Покупатель"
+    nick = f"@{customer.username}" if customer is not None and customer.username else "не указан"
+    card = _notice_text(lines, quantity, total, buyer=buyer, nick=nick)
     first: tuple[int, int] | None = None
     for admin in admins:
         if admin.user.is_bot:
@@ -808,10 +827,12 @@ async def reserve(callback: CallbackQuery, state: FSMContext) -> None:
     message = callback.message
     if message is None:
         return
+    seller = _seller_keyboard(text)
+    shown = f"Заказ принят\n\n{text}\n\nНапишите продавцу, чтобы согласовать оплату."
     if message.photo:
-        await message.edit_caption(caption=text, reply_markup=None)
+        await message.edit_caption(caption=shown, reply_markup=seller)
     else:
-        await message.edit_text(text, reply_markup=None)
+        await message.edit_text(shown, reply_markup=seller)
     await state.update_data(can_reserve=False)
 
 
@@ -1270,18 +1291,6 @@ async def _open_named_category(
         }
     )
     await _show_gear_step(target, session, state)
-
-
-@router.message(F.text == BTN_GEAR)
-async def open_gear(message: Message, state: FSMContext) -> None:
-    async with shop_session_maker() as session:
-        await _show_form(message, session, state)
-
-
-@router.message(F.text == BTN_ACCESSORIES)
-async def open_accessories(message: Message, state: FSMContext) -> None:
-    async with shop_session_maker() as session:
-        await _open_named_category(message, session, state, "Аксессуары", "acc")
 
 
 @router.callback_query(ShopCB.filter(F.action == "gcat"))

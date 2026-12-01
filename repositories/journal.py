@@ -316,8 +316,18 @@ def _period_filter(column, start, end):
     return column >= begin, column < finish
 
 
-async def list_entries(session: AsyncSession) -> list[JournalEntry]:
-    entries = await _collect_entries(session, limit=JOURNAL_LIMIT)
+def _keep(entries: list[JournalEntry], kinds: frozenset[str] | None) -> list[JournalEntry]:
+    if not kinds:
+        return entries
+    return [item for item in entries if item.kind in kinds]
+
+
+async def list_entries(
+    session: AsyncSession,
+    *,
+    kinds: frozenset[str] | None = None,
+) -> list[JournalEntry]:
+    entries = _keep(await _collect_entries(session, limit=JOURNAL_LIMIT), kinds)
     entries.sort(key=lambda item: item.created_at, reverse=True)
     return entries[:JOURNAL_LIMIT]
 
@@ -328,16 +338,20 @@ async def list_period(
     end: date,
     *,
     page: int = 0,
+    kinds: frozenset[str] | None = None,
 ) -> tuple[list[JournalEntry], int]:
-    entries = await _collect_entries(
-        session,
-        sale_filters=_period_filter(Sale.created_at, start, end),
-        batch_filters=_period_filter(Batch.created_at, start, end),
-        transfer_filters=_period_filter(CashTransfer.created_at, start, end),
-        withdraw_filters=_period_filter(CashWithdrawal.created_at, start, end),
-        deposit_filters=_period_filter(CashDeposit.created_at, start, end),
-        writeoff_filters=_period_filter(StockWriteOff.created_at, start, end),
-        hold_filters=_period_filter(Reservation.created_at, start, end),
+    entries = _keep(
+        await _collect_entries(
+            session,
+            sale_filters=_period_filter(Sale.created_at, start, end),
+            batch_filters=_period_filter(Batch.created_at, start, end),
+            transfer_filters=_period_filter(CashTransfer.created_at, start, end),
+            withdraw_filters=_period_filter(CashWithdrawal.created_at, start, end),
+            deposit_filters=_period_filter(CashDeposit.created_at, start, end),
+            writeoff_filters=_period_filter(StockWriteOff.created_at, start, end),
+            hold_filters=_period_filter(Reservation.created_at, start, end),
+        ),
+        kinds,
     )
     entries.sort(key=lambda item: item.created_at, reverse=True)
     total = len(entries)
