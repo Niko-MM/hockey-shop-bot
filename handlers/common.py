@@ -14,12 +14,19 @@ def _is_admin(message: Message) -> bool:
     return user is not None and settings.is_admin(user.id)
 
 
+_WELCOME = (
+    "🏒 <b>Добрый день! Вас приветствует магазин «ХОККЕЮГА».</b>\n\n"
+    "В нашем каталоге Вы можете подобрать клюшки и хоккейную экипировку.\n\n"
+    "👇 <b>Выберите категорию товаров, которая Вас интересует:</b>"
+)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     if _is_admin(message):
         await message.answer(SWITCH_TEXT, reply_markup=main_menu())
         return
-    await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
+    await message.answer(_WELCOME, reply_markup=buyer_menu(), parse_mode="HTML")
 
 
 @router.message(Command("cancel"))

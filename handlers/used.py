@@ -1,3 +1,4 @@
+import html
 from decimal import Decimal
 
 from aiogram import F, Router
@@ -374,7 +375,7 @@ def _used_order_text(stick: UsedStick, buyer: str, nick: str) -> str:
     lines = [f"Клюшка {stick_code(stick.id)}", "", f"{kind} · {grip} хват"]
     if description:
         lines.extend(["", description])
-    lines.extend(["", "Город:", "Доставка:", "", f"Покупатель: {buyer}", f"Ник: {nick}"])
+    lines.extend(["", f"Покупатель: {buyer}", f"Ник: {nick}"])
     return "\n".join(lines)
 
 
@@ -384,21 +385,57 @@ def _admin_contact() -> str:
 
 
 def _client_caption(stick: UsedStick) -> str:
-    text = f"{_deck_caption(stick)}\n\nДля оплаты напишите {_admin_contact()}"
-    return text[:1024]
+    grip = html.escape(GRIP_LABELS.get(stick.grip, stick.grip))
+    contact = html.escape(_admin_contact())
+    instruction = "\n".join(
+        [
+            "👇 <b>Как оформить заказ:</b>",
+            "1. Скопируйте шаблон из следующего сообщения.",
+            f"2. Заполните свои данные и отправьте менеджеру: {contact}",
+        ]
+    )
+    head = [f"Клюшка {stick_code(stick.id)}", f"Хват: {grip}"]
+    description = html.escape(stick.description.strip())
+    room = 1024 - len(instruction) - 2
+    body = "\n".join(head)
+    if description and room > len(body) + 2:
+        body = f"{body}\n\n{description[: room - len(body) - 2].rstrip()}"
+    return f"{body}\n\n{instruction}"
+
+
+def _client_template(stick: UsedStick) -> str:
+    text = "\n".join(
+        [
+            f"Заказ: Клюшка #{stick_code(stick.id)}",
+            "Способ доставки (СДЭК / Почта России):",
+            "Адрес отделения:",
+            "ФИО получателя:",
+            "Телефон:",
+        ]
+    )
+    return f"<pre>{html.escape(text)}</pre>"
 
 
 async def _send_client_card(message: Message, stick: UsedStick, reply_markup=None) -> bool:
     caption = _client_caption(stick)
     photos = stick.photos[:10]
     if not photos:
-        await message.answer(caption, reply_markup=reply_markup)
+        await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
         return True
     if len(photos) == 1:
-        await message.answer_photo(photos[0].file_id, caption=caption, reply_markup=reply_markup)
+        await message.answer_photo(
+            photos[0].file_id,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
         return True
     media = [
-        InputMediaPhoto(media=photo.file_id, caption=caption if index == 0 else None)
+        InputMediaPhoto(
+            media=photo.file_id,
+            caption=caption if index == 0 else None,
+            parse_mode="HTML" if index == 0 else None,
+        )
         for index, photo in enumerate(photos)
     ]
     await message.answer_media_group(media)
@@ -497,6 +534,7 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
     await _notify_used_admins(message.bot, stick_id, order, file_ids)
     await _delete_deck(message.bot, message.chat.id, data)
     placed = await _send_client_card(message, stick, reply_markup=buyer_menu())
+    await message.answer(_client_template(stick), parse_mode="HTML")
     await state.set_data({})
     if not placed:
         await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
