@@ -360,44 +360,20 @@ async def deck_grip(message: Message, state: FSMContext) -> None:
         await state.set_data({})
         await message.answer("Пока нет таких клюшек.", reply_markup=buyer_menu())
         return
-    first = random.choice(stick_ids)
-    await state.update_data(
-        deck_stage="deck",
-        deck_ids=stick_ids,
-        deck_path=[first],
-        deck_pos=0,
-        album_ids=[],
-    )
+    random.shuffle(stick_ids)
+    await state.update_data(deck_stage="deck", deck_ids=stick_ids, deck_pos=0, album_ids=[])
     await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
 
 
 def _current_stick_id(data: dict) -> int | None:
-    path = [int(item) for item in list(data.get("deck_path") or [])]
-    if path:
-        pos = int(data.get("deck_pos") or 0)
-        pos = min(max(pos, 0), len(path) - 1)
-        return path[pos]
     ids = [int(item) for item in list(data.get("deck_ids") or [])]
     if not ids:
         return None
-    return ids[int(data.get("deck_pos") or 0) % len(ids)]
-
-
-def _step_forward(data: dict) -> tuple[list[int], int] | None:
-    pool = [int(item) for item in list(data.get("deck_ids") or [])]
-    path = [int(item) for item in list(data.get("deck_path") or [])]
-    if not path and pool:
-        path = [random.choice(pool)]
-    if not path:
+    pos = int(data.get("deck_pos") or 0)
+    if pos < 0 or pos >= len(ids):
         return None
-    pos = min(max(int(data.get("deck_pos") or 0), 0), len(path) - 1)
-    choices = [item for item in pool if item != path[pos]]
-    if not choices:
-        return None
-    path = path[: pos + 1]
-    path.append(random.choice(choices))
-    return path, pos + 1
+    return ids[pos]
 
 
 async def _drop_press(message: Message) -> None:
@@ -413,21 +389,24 @@ async def shift_deck(message: Message, state: FSMContext) -> None:
     if data.get("deck_stage") != "deck":
         return
     await _drop_press(message)
-    path = [int(item) for item in list(data.get("deck_path") or [])]
+    ids = [int(item) for item in list(data.get("deck_ids") or [])]
     pos = int(data.get("deck_pos") or 0)
+    if not ids:
+        return
     if message.text == BTN_DECK_PREV:
-        if not path or pos <= 0:
+        if pos <= 0:
             await message.answer("Это начало.")
             return
-        await state.update_data(deck_pos=pos - 1)
-        await _show_deck_card(message, state)
-        return
-    step = _step_forward(data)
-    if step is None:
+        pos -= 1
+    elif len(ids) < 2:
         await message.answer("Это единственная.")
         return
-    new_path, new_pos = step
-    await state.update_data(deck_path=new_path, deck_pos=new_pos)
+    elif pos >= len(ids) - 1:
+        await message.answer("Это конец колоды.")
+        return
+    else:
+        pos += 1
+    await state.update_data(deck_pos=pos)
     await _show_deck_card(message, state)
 
 
@@ -563,14 +542,11 @@ async def deck_reserve_back(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("deck_stage") != "confirm":
         return
-    step = _step_forward(data)
-    if step is None:
-        await state.update_data(deck_stage="deck")
-        await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
-        await _show_deck_card(message, state)
-        return
-    new_path, new_pos = step
-    await state.update_data(deck_stage="deck", deck_path=new_path, deck_pos=new_pos)
+    ids = [int(item) for item in list(data.get("deck_ids") or [])]
+    pos = int(data.get("deck_pos") or 0)
+    if ids and pos < len(ids) - 1:
+        pos += 1
+    await state.update_data(deck_stage="deck", deck_pos=pos)
     await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
 
