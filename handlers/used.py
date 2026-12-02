@@ -1,4 +1,5 @@
 import html
+import random
 from decimal import Decimal
 
 from aiogram import F, Router
@@ -259,6 +260,20 @@ async def _delete_deck(bot, chat_id: int, data: dict) -> None:
             pass
 
 
+async def _kind_has_sticks(kind: str) -> bool:
+    async with shop_session_maker() as session:
+        stick_id = await session.scalar(
+            select(UsedStick.id)
+            .join(UsedPhoto, UsedPhoto.stick_id == UsedStick.id)
+            .where(
+                UsedStick.status == UsedStickStatus.AVAILABLE,
+                UsedStick.kind == kind,
+            )
+            .limit(1)
+        )
+    return stick_id is not None
+
+
 async def _deck_ids(kind: str, grip: str) -> list[int]:
     async with shop_session_maker() as session:
         rows = (
@@ -278,15 +293,14 @@ async def _deck_ids(kind: str, grip: str) -> list[int]:
 
 async def _publish_deck(bot, chat_id: int, state: FSMContext) -> None:
     data = await state.get_data()
-    ids = list(data.get("deck_ids") or [])
-    if not ids:
+    stick_id = _current_stick_id(data)
+    if stick_id is None:
         return
     await _delete_deck(bot, chat_id, data)
-    pos = int(data.get("deck_pos") or 0) % len(ids)
     async with shop_session_maker() as session:
         stick = await session.scalar(
             select(UsedStick)
-            .where(UsedStick.id == ids[pos])
+            .where(UsedStick.id == stick_id)
             .options(selectinload(UsedStick.photos))
         )
     if stick is None or not stick.photos:
@@ -303,7 +317,7 @@ async def _publish_deck(bot, chat_id: int, state: FSMContext) -> None:
         ]
         album = await bot.send_media_group(chat_id, media)
         album_ids = [item.message_id for item in album]
-    await state.update_data(album_ids=album_ids, deck_pos=pos)
+    await state.update_data(album_ids=album_ids)
 
 
 async def _show_deck_card(message: Message, state: FSMContext) -> None:
@@ -324,6 +338,10 @@ async def deck_kind(message: Message, state: FSMContext) -> None:
     if data.get("deck_stage") != "kind":
         return
     kind = KIND_PLAYER if message.text == BTN_KIND_PLAYER else KIND_GOALIE
+    if not await _kind_has_sticks(kind):
+        await state.set_data({})
+        await message.answer("Пока нет таких клюшек.", reply_markup=buyer_menu())
+        return
     await state.update_data(deck_stage="grip", deck_kind=kind)
     await message.answer(f"{KIND_LABELS[kind]}. Какой хват?", reply_markup=repaired_grip_menu())
 
@@ -339,12 +357,47 @@ async def deck_grip(message: Message, state: FSMContext) -> None:
     grip = GRIP_LEFT if message.text == BTN_GRIP_LEFT else GRIP_RIGHT
     stick_ids = await _deck_ids(str(kind), grip)
     if not stick_ids:
-        await message.answer("Пока нет таких клюшек.", reply_markup=repaired_kind_menu())
-        await state.update_data(deck_stage="kind")
+        await state.set_data({})
+        await message.answer("Пока нет таких клюшек.", reply_markup=buyer_menu())
         return
-    await state.update_data(deck_stage="deck", deck_ids=stick_ids, deck_pos=0, album_ids=[])
+    first = random.choice(stick_ids)
+    await state.update_data(
+        deck_stage="deck",
+        deck_ids=stick_ids,
+        deck_path=[first],
+        deck_pos=0,
+        album_ids=[],
+    )
     await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
+
+
+def _current_stick_id(data: dict) -> int | None:
+    path = [int(item) for item in list(data.get("deck_path") or [])]
+    if path:
+        pos = int(data.get("deck_pos") or 0)
+        pos = min(max(pos, 0), len(path) - 1)
+        return path[pos]
+    ids = [int(item) for item in list(data.get("deck_ids") or [])]
+    if not ids:
+        return None
+    return ids[int(data.get("deck_pos") or 0) % len(ids)]
+
+
+def _step_forward(data: dict) -> tuple[list[int], int] | None:
+    pool = [int(item) for item in list(data.get("deck_ids") or [])]
+    path = [int(item) for item in list(data.get("deck_path") or [])]
+    if not path and pool:
+        path = [random.choice(pool)]
+    if not path:
+        return None
+    pos = min(max(int(data.get("deck_pos") or 0), 0), len(path) - 1)
+    choices = [item for item in pool if item != path[pos]]
+    if not choices:
+        return None
+    path = path[: pos + 1]
+    path.append(random.choice(choices))
+    return path, pos + 1
 
 
 @router.message(F.text.in_({BTN_DECK_PREV, BTN_DECK_NEXT}))
@@ -352,13 +405,21 @@ async def shift_deck(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("deck_stage") != "deck":
         return
-    ids = list(data.get("deck_ids") or [])
-    if len(ids) < 2:
+    path = [int(item) for item in list(data.get("deck_path") or [])]
+    pos = int(data.get("deck_pos") or 0)
+    if message.text == BTN_DECK_PREV:
+        if not path or pos <= 0:
+            await message.answer("Это начало.")
+            return
+        await state.update_data(deck_pos=pos - 1)
+        await _show_deck_card(message, state)
+        return
+    step = _step_forward(data)
+    if step is None:
         await message.answer("Это единственная.")
         return
-    step = -1 if message.text == BTN_DECK_PREV else 1
-    pos = (int(data.get("deck_pos") or 0) + step) % len(ids)
-    await state.update_data(deck_pos=pos)
+    new_path, new_pos = step
+    await state.update_data(deck_path=new_path, deck_pos=new_pos)
     await _show_deck_card(message, state)
 
 
@@ -494,11 +555,14 @@ async def deck_reserve_back(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("deck_stage") != "confirm":
         return
-    ids = list(data.get("deck_ids") or [])
-    pos = int(data.get("deck_pos") or 0)
-    if len(ids) > 1:
-        pos = (pos + 1) % len(ids)
-    await state.update_data(deck_stage="deck", deck_pos=pos)
+    step = _step_forward(data)
+    if step is None:
+        await state.update_data(deck_stage="deck")
+        await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
+        await _show_deck_card(message, state)
+        return
+    new_path, new_pos = step
+    await state.update_data(deck_stage="deck", deck_path=new_path, deck_pos=new_pos)
     await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
 
@@ -508,15 +572,14 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("deck_stage") != "confirm" or message.from_user is None:
         return
-    ids = list(data.get("deck_ids") or [])
-    if not ids:
+    stick_id = _current_stick_id(data)
+    if stick_id is None:
         return
-    pos = int(data.get("deck_pos") or 0) % len(ids)
     buyer, nick = _buyer_lines(message.from_user)
     async with shop_session_maker() as session:
         stick = await session.scalar(
             select(UsedStick)
-            .where(UsedStick.id == ids[pos])
+            .where(UsedStick.id == stick_id)
             .options(selectinload(UsedStick.photos))
         )
         if stick is None or stick.status != UsedStickStatus.AVAILABLE:
