@@ -368,7 +368,7 @@ async def deck_grip(message: Message, state: FSMContext) -> None:
         deck_pos=0,
         album_ids=[],
     )
-    await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
+    await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
 
 
@@ -400,11 +400,19 @@ def _step_forward(data: dict) -> tuple[list[int], int] | None:
     return path, pos + 1
 
 
+async def _drop_press(message: Message) -> None:
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+
 @router.message(F.text.in_({BTN_DECK_PREV, BTN_DECK_NEXT}))
 async def shift_deck(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("deck_stage") != "deck":
         return
+    await _drop_press(message)
     path = [int(item) for item in list(data.get("deck_path") or [])]
     pos = int(data.get("deck_pos") or 0)
     if message.text == BTN_DECK_PREV:
@@ -558,12 +566,12 @@ async def deck_reserve_back(message: Message, state: FSMContext) -> None:
     step = _step_forward(data)
     if step is None:
         await state.update_data(deck_stage="deck")
-        await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
+        await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
         await _show_deck_card(message, state)
         return
     new_path, new_pos = step
     await state.update_data(deck_stage="deck", deck_path=new_path, deck_pos=new_pos)
-    await message.answer("Листай стрелками.", reply_markup=repaired_deck_menu())
+    await message.answer(SWITCH_TEXT, reply_markup=repaired_deck_menu())
     await _show_deck_card(message, state)
 
 
