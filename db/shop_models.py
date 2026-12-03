@@ -286,3 +286,16 @@ class ReservationNotice(ShopBase):
     with_buttons: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     reservation: Mapped[ShopReservation] = relationship(back_populates="notices")
+
+
+class UsedOrderNotice(ShopBase):
+    """Карточка б/у брони у админа. Нужна, чтобы пометка продажи или отмены появилась у всех."""
+
+    __tablename__ = "used_order_notices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stick_id: Mapped[int] = mapped_column(ForeignKey("used_sticks.id"), nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    body: Mapped[str] = mapped_column(String(1024), nullable=False)

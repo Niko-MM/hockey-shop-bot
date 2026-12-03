@@ -12,7 +12,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
 from db.shop_engine import shop_session_maker
-from db.shop_models import Customer, UsedPhoto, UsedStick, UsedStickStatus
+from db.shop_models import Customer, UsedOrderNotice, UsedPhoto, UsedStick, UsedStickStatus
 from handlers.shop import _is_channel_admin
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
@@ -54,8 +54,8 @@ _DESCRIPTION_TEMPLATE = (
     "Загиб:\n"
     "Флекс:\n"
     "Длина:\n"
-    "Цена:\n"
-    "Описание:"
+    "Цена: 2500₽\n"
+    "Зона ремонта:"
 )
 
 
@@ -504,21 +504,70 @@ async def _used_customer(session, user) -> Customer:
     return customer
 
 
+async def _remember_notice(
+    stick_id: int,
+    chat_id: int,
+    message_id: int,
+    kind: str,
+    body: str,
+) -> None:
+    async with shop_session_maker() as session:
+        session.add(
+            UsedOrderNotice(
+                stick_id=stick_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                kind=kind,
+                body=body[:1024],
+            )
+        )
+        await session.commit()
+
+
 async def _send_order(bot, chat_id, stick_id: int, order: str, file_ids: list[str]) -> None:
-    card = f"Новая бронь\n\n{order}"
+    card = f"Новая бронь\n\n{order}"[:1024]
     buttons = used_admin_keyboard(stick_id)
     if len(file_ids) > 1:
         media = [
-            InputMediaPhoto(media=file_id, caption=card[:1024] if index == 0 else None)
+            InputMediaPhoto(media=file_id, caption=card if index == 0 else None)
             for index, file_id in enumerate(file_ids[:10])
         ]
         await bot.send_media_group(chat_id, media)
-        await bot.send_message(chat_id, "Продажа или отмена.", reply_markup=buttons)
+        sent = await bot.send_message(chat_id, "Продажа или отмена.", reply_markup=buttons)
+        await _remember_notice(stick_id, chat_id, sent.message_id, "text", "Продажа или отмена.")
         return
     if file_ids:
-        await bot.send_photo(chat_id, file_ids[0], caption=card[:1024], reply_markup=buttons)
+        sent = await bot.send_photo(chat_id, file_ids[0], caption=card, reply_markup=buttons)
+        await _remember_notice(stick_id, chat_id, sent.message_id, "photo", card)
         return
-    await bot.send_message(chat_id, card, reply_markup=buttons)
+    sent = await bot.send_message(chat_id, card, reply_markup=buttons)
+    await _remember_notice(stick_id, chat_id, sent.message_id, "text", card)
+
+
+async def _mark_order_notices(bot, stick_id: int, mark: str) -> None:
+    async with shop_session_maker() as session:
+        notices = (
+            await session.scalars(select(UsedOrderNotice).where(UsedOrderNotice.stick_id == stick_id))
+        ).all()
+    for notice in notices:
+        text = f"{notice.body}\n\n{mark}"[:1024]
+        try:
+            if notice.kind == "photo":
+                await bot.edit_message_caption(
+                    chat_id=notice.chat_id,
+                    message_id=notice.message_id,
+                    caption=text,
+                    reply_markup=None,
+                )
+            else:
+                await bot.edit_message_text(
+                    text,
+                    chat_id=notice.chat_id,
+                    message_id=notice.message_id,
+                    reply_markup=None,
+                )
+        except TelegramBadRequest:
+            continue
 
 
 async def _notify_used_admins(bot, stick_id: int, order: str, file_ids: list[str]) -> None:
@@ -764,16 +813,9 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
             return
         stick.status = UsedStickStatus.SOLD if sold else UsedStickStatus.AVAILABLE
         await session.commit()
-    mark = "Продано" if sold else "Отмена"
-    if callback.message is not None:
-        if callback.message.photo:
-            await callback.message.edit_caption(
-                caption=f"{callback.message.caption}\n\n{mark}",
-                reply_markup=None,
-            )
-        elif callback.message.text:
-            await callback.message.edit_text(f"{callback.message.text}\n\n{mark}", reply_markup=None)
-    await callback.answer("Продано" if sold else "Отменил")
+    mark = "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
+    await _mark_order_notices(callback.bot, callback_data.item_id, mark)
+    await callback.answer("Подтвердил" if sold else "Отменил")
 
 
 @router.message(F.text == BTN_USED_JOURNAL)
