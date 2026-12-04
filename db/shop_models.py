@@ -288,6 +288,33 @@ class ReservationNotice(ShopBase):
     reservation: Mapped[ShopReservation] = relationship(back_populates="notices")
 
 
+class UsedOrderStatus(str, Enum):
+    """Жизнь заявки на б/у клюшку."""
+
+    WAITING = "waiting"
+    SOLD = "sold"
+    CANCELLED = "cancelled"
+    RETURNED = "returned"
+
+
+class UsedOrder(ShopBase):
+    """Заявка на б/у клюшку. customer_id пустой у броней, сделанных до появления заявок."""
+
+    __tablename__ = "used_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stick_id: Mapped[int] = mapped_column(ForeignKey("used_sticks.id"), nullable=False)
+    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 class UsedOrderNotice(ShopBase):
     """Карточка б/у брони у админа. Нужна, чтобы пометка продажи или отмены появилась у всех."""
 
@@ -295,6 +322,7 @@ class UsedOrderNotice(ShopBase):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     stick_id: Mapped[int] = mapped_column(ForeignKey("used_sticks.id"), nullable=False)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("used_orders.id"), nullable=True)
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     message_id: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)

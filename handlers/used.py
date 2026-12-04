@@ -1,5 +1,6 @@
 import html
 import random
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from aiogram import F, Router
@@ -12,7 +13,15 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
 from db.shop_engine import shop_session_maker
-from db.shop_models import Customer, UsedOrderNotice, UsedPhoto, UsedStick, UsedStickStatus
+from db.shop_models import (
+    Customer,
+    UsedOrder,
+    UsedOrderNotice,
+    UsedOrderStatus,
+    UsedPhoto,
+    UsedStick,
+    UsedStickStatus,
+)
 from handlers.shop import _is_channel_admin
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
@@ -254,6 +263,22 @@ async def _swap_status(session, stick_id: int, old: str, new: str) -> bool:
         .values(status=new)
     )
     return result.rowcount == 1
+
+
+async def _close_order(session, stick_id: int, old: str, new: str, user_id: int | None) -> int | None:
+    """Закрывает последнюю заявку клюшки в статусе old. Возвращает её id или None."""
+    order = await session.scalar(
+        select(UsedOrder)
+        .where(UsedOrder.stick_id == stick_id, UsedOrder.status == old)
+        .order_by(UsedOrder.id.desc())
+        .limit(1)
+    )
+    if order is None:
+        return None
+    order.status = new
+    order.closed_at = datetime.now(timezone.utc)
+    order.closed_by = user_id
+    return order.id
 
 
 def _deck_caption(stick: UsedStick) -> str:
@@ -516,6 +541,7 @@ async def _used_customer(session, user) -> Customer:
 
 async def _remember_notice(
     stick_id: int,
+    order_id: int,
     chat_id: int,
     message_id: int,
     kind: str,
@@ -525,6 +551,7 @@ async def _remember_notice(
         session.add(
             UsedOrderNotice(
                 stick_id=stick_id,
+                order_id=order_id,
                 chat_id=chat_id,
                 message_id=message_id,
                 kind=kind,
@@ -534,7 +561,9 @@ async def _remember_notice(
         await session.commit()
 
 
-async def _send_order(bot, chat_id, stick_id: int, order: str, file_ids: list[str]) -> None:
+async def _send_order(
+    bot, chat_id, stick_id: int, order_id: int, order: str, file_ids: list[str]
+) -> None:
     card = f"Новая бронь\n\n{order}"[:1024]
     buttons = used_admin_keyboard(stick_id)
     if len(file_ids) > 1:
@@ -544,14 +573,16 @@ async def _send_order(bot, chat_id, stick_id: int, order: str, file_ids: list[st
         ]
         await bot.send_media_group(chat_id, media)
         sent = await bot.send_message(chat_id, "Продажа или отмена.", reply_markup=buttons)
-        await _remember_notice(stick_id, chat_id, sent.message_id, "text", "Продажа или отмена.")
+        await _remember_notice(
+            stick_id, order_id, chat_id, sent.message_id, "text", "Продажа или отмена."
+        )
         return
     if file_ids:
         sent = await bot.send_photo(chat_id, file_ids[0], caption=card, reply_markup=buttons)
-        await _remember_notice(stick_id, chat_id, sent.message_id, "photo", card)
+        await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "photo", card)
         return
     sent = await bot.send_message(chat_id, card, reply_markup=buttons)
-    await _remember_notice(stick_id, chat_id, sent.message_id, "text", card)
+    await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "text", card)
 
 
 async def _mark_order_notices(bot, stick_id: int, mark: str) -> None:
@@ -580,10 +611,12 @@ async def _mark_order_notices(bot, stick_id: int, mark: str) -> None:
             continue
 
 
-async def _notify_used_admins(bot, stick_id: int, order: str, file_ids: list[str]) -> None:
+async def _notify_used_admins(
+    bot, stick_id: int, order_id: int, order: str, file_ids: list[str]
+) -> None:
     for admin_id in settings.admin_ids:
         try:
-            await _send_order(bot, admin_id, stick_id, order, file_ids)
+            await _send_order(bot, admin_id, stick_id, order_id, order, file_ids)
         except (TelegramForbiddenError, TelegramBadRequest):
             continue
 
@@ -632,13 +665,21 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
             await message.answer("Эта клюшка уже забронирована.", reply_markup=repaired_deck_menu())
             await _show_deck_card(message, state)
             return
-        await _used_customer(session, message.from_user)
+        customer = await _used_customer(session, message.from_user)
+        used_order = UsedOrder(
+            stick_id=stick.id,
+            customer_id=customer.id,
+            status=UsedOrderStatus.WAITING,
+        )
+        session.add(used_order)
+        await session.flush()
+        order_id = used_order.id
         order = _used_order_text(stick, buyer, nick)
         file_ids = [photo.file_id for photo in stick.photos]
         stick_id = stick.id
         await session.commit()
         session.expunge(stick)
-    await _notify_used_admins(message.bot, stick_id, order, file_ids)
+    await _notify_used_admins(message.bot, stick_id, order_id, order, file_ids)
     await _delete_deck(message.bot, message.chat.id, data)
     placed = await _send_client_card(message, stick, reply_markup=buyer_menu())
     await message.answer(_client_template(stick), parse_mode="HTML")
@@ -823,6 +864,13 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
         if not await _swap_status(session, callback_data.item_id, UsedStickStatus.RESERVED, new):
             await callback.answer("Бронь уже закрыта", show_alert=True)
             return
+        await _close_order(
+            session,
+            callback_data.item_id,
+            UsedOrderStatus.WAITING,
+            UsedOrderStatus.SOLD if sold else UsedOrderStatus.CANCELLED,
+            user.id,
+        )
         await session.commit()
     mark = "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
     await _mark_order_notices(callback.bot, callback_data.item_id, mark)
@@ -929,6 +977,7 @@ async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
             await callback.answer("Сначала сними бронь", show_alert=True)
             return
         await session.execute(delete(UsedOrderNotice).where(UsedOrderNotice.stick_id == stick.id))
+        await session.execute(delete(UsedOrder).where(UsedOrder.stick_id == stick.id))
         await session.execute(delete(UsedPhoto).where(UsedPhoto.stick_id == stick.id))
         await session.delete(stick)
         await session.commit()
@@ -951,6 +1000,13 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
         ):
             await callback.answer("Продажи нет", show_alert=True)
             return
+        await _close_order(
+            session,
+            callback_data.item_id,
+            UsedOrderStatus.SOLD,
+            UsedOrderStatus.RETURNED,
+            callback.from_user.id,
+        )
         await session.commit()
     await callback.answer("Вернул в колоду")
     if callback.message:

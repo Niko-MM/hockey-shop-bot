@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from db.shop_models import ShopBase
@@ -30,11 +30,39 @@ shop_session_maker = async_sessionmaker(
 )
 
 
+def _migrate_shop_schema(sync_conn) -> None:
+    """Повторный запуск безопасен: колонку и заявки добавляет, только если их ещё нет."""
+    ShopBase.metadata.create_all(sync_conn)
+    columns = {column["name"] for column in inspect(sync_conn).get_columns("used_order_notices")}
+    if "order_id" not in columns:
+        sync_conn.execute(
+            text("ALTER TABLE used_order_notices ADD COLUMN order_id INTEGER REFERENCES used_orders(id)")
+        )
+    sync_conn.execute(
+        text(
+            "INSERT INTO used_orders (stick_id, status, created_at) "
+            "SELECT s.id, 'waiting', CURRENT_TIMESTAMP FROM used_sticks s "
+            "WHERE s.status = 'reserved' AND NOT EXISTS ("
+            "SELECT 1 FROM used_orders o WHERE o.stick_id = s.id AND o.status = 'waiting')"
+        )
+    )
+    sync_conn.execute(
+        text(
+            "UPDATE used_order_notices SET order_id = ("
+            "SELECT o.id FROM used_orders o "
+            "WHERE o.stick_id = used_order_notices.stick_id AND o.status = 'waiting') "
+            "WHERE order_id IS NULL AND EXISTS ("
+            "SELECT 1 FROM used_orders o "
+            "WHERE o.stick_id = used_order_notices.stick_id AND o.status = 'waiting')"
+        )
+    )
+
+
 async def init_shop_db() -> None:
     """Создаёт data/shop.db, таблицы и категории. Повторный запуск не затирает уже введённые товары."""
     SHOP_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     async with shop_engine.begin() as connection:
-        await connection.run_sync(ShopBase.metadata.create_all)
+        await connection.run_sync(_migrate_shop_schema)
     async with shop_session_maker() as session:
         await seed_shop_categories(session)
         await seed_shop_preview(session)
