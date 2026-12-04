@@ -15,9 +15,10 @@ from repositories import stock
 from repositories.sales import OutOfStockError
 from repositories.writeoffs import create_writeoff
 from states.writeoff import WriteOffFlow
+from utils.access import admin_only
 from utils.money import format_money
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 

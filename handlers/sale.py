@@ -26,9 +26,10 @@ from repositories import stock
 from repositories.sales import OutOfStockError, create_sale
 from repositories.sellers import InactiveSellerError
 from states.sale import SaleFlow
+from utils.access import admin_only
 from utils.money import format_money, parse_money
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 

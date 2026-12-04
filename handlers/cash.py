@@ -24,11 +24,12 @@ from repositories import sellers as sellers_repo
 from repositories.catalog import InUseError
 from repositories.sellers import InactiveSellerError, InsufficientFundsError
 from states.sellers import DepositCash, ReportPeriod, TransferCash, WithdrawCash
+from utils.access import admin_only
 from utils.dates import format_input_date, format_range, parse_date, today
 from utils.money import format_money, parse_money
 from utils.revenue_chart import render_revenue_chart
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 

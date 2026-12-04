@@ -19,9 +19,10 @@ from keyboards.menu import BTN_INCOME, BTN_SALE, BTN_SERVICE, BTN_STOCK
 from repositories import journal as journal_repo
 from repositories.journal import JOURNAL_LIMIT, CannotUndoError
 from states.journal import JournalPeriod
+from utils.access import admin_only
 from utils.dates import format_input_date, format_range, parse_date, today
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 TELEGRAM_TEXT_LIMIT = 3500

@@ -22,9 +22,10 @@ from repositories import batches as batches_repo
 from repositories import catalog
 from repositories import sheet_income as sheet_repo
 from states.income import Income
+from utils.access import admin_only
 from utils.money import format_money, parse_money
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE, BTN_USED_JOURNAL}
 

@@ -18,8 +18,9 @@ from repositories.catalog import DuplicateNameError, InUseError
 from repositories.sellers import SellerBalanceError, SellerHasHoldError
 from states.catalog import AddColor, AddCurve, AddFlex, AddGrip, AddModel, RenameModel
 from states.sellers import AddSeller
+from utils.access import admin_only
 
-router = Router()
+router = admin_only(Router())
 
 MENU_TEXTS = {BTN_SALE, BTN_INCOME, BTN_STOCK, BTN_SERVICE}
 NOT_TEXT = "Нужно название текстом."
