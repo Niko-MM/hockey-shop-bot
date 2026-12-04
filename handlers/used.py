@@ -529,6 +529,8 @@ async def _send_client_card(message: Message, stick: UsedStick, reply_markup=Non
 async def _used_customer(session, user) -> Customer:
     customer = await session.scalar(select(Customer).where(Customer.telegram_id == user.id))
     if customer is not None:
+        customer.name = user.full_name or customer.name
+        customer.username = user.username
         return customer
     customer = Customer(
         telegram_id=user.id,

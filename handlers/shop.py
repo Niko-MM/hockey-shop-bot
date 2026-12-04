@@ -598,6 +598,8 @@ async def _customer(session: AsyncSession, callback: CallbackQuery) -> Customer 
         return None
     customer = await session.scalar(select(Customer).where(Customer.telegram_id == user.id))
     if customer is not None:
+        customer.name = user.full_name or customer.name
+        customer.username = user.username
         return customer
     customer = Customer(
         telegram_id=user.id,
