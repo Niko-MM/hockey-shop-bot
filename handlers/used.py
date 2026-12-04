@@ -565,7 +565,7 @@ async def _send_order(
     bot, chat_id, stick_id: int, order_id: int, order: str, file_ids: list[str]
 ) -> None:
     card = f"Новая бронь\n\n{order}"[:1024]
-    buttons = used_admin_keyboard(stick_id)
+    buttons = used_admin_keyboard(order_id)
     if len(file_ids) > 1:
         media = [
             InputMediaPhoto(media=file_id, caption=card if index == 0 else None)
@@ -585,11 +585,14 @@ async def _send_order(
     await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "text", card)
 
 
-async def _mark_order_notices(bot, stick_id: int, mark: str) -> None:
+async def _mark_order_notices(bot, mark: str, *, order_id: int | None, stick_id: int) -> None:
+    """Без order_id трогает только старые карточки клюшки, не привязанные к заявке."""
+    if order_id is not None:
+        where = UsedOrderNotice.order_id == order_id
+    else:
+        where = (UsedOrderNotice.stick_id == stick_id) & UsedOrderNotice.order_id.is_(None)
     async with shop_session_maker() as session:
-        notices = (
-            await session.scalars(select(UsedOrderNotice).where(UsedOrderNotice.stick_id == stick_id))
-        ).all()
+        notices = (await session.scalars(select(UsedOrderNotice).where(where))).all()
     for notice in notices:
         text = f"{notice.body}\n\n{mark}"[:1024]
         try:
@@ -850,12 +853,21 @@ async def _recent_used() -> list[tuple[int, str, str, str]]:
         return [(row.id, row.kind, row.grip, row.status) for row in rows]
 
 
+async def _can_close(callback: CallbackQuery) -> bool:
+    user = callback.from_user
+    return user is not None and (
+        settings.is_admin(user.id) or await _is_channel_admin(callback.bot, user.id)
+    )
+
+
+def _close_mark(sold: bool) -> str:
+    return "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
+
+
 @router.callback_query(ShopCB.filter(F.action.in_({"used_sale", "used_cancel"})))
 async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    user = callback.from_user
-    if user is None or not (
-        settings.is_admin(user.id) or await _is_channel_admin(callback.bot, user.id)
-    ):
+    """Старые карточки: в кнопке номер клюшки, заявку ищем по нему."""
+    if not await _can_close(callback):
         await callback.answer("Только админ", show_alert=True)
         return
     sold = callback_data.action == "used_sale"
@@ -864,16 +876,48 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
         if not await _swap_status(session, callback_data.item_id, UsedStickStatus.RESERVED, new):
             await callback.answer("Бронь уже закрыта", show_alert=True)
             return
-        await _close_order(
+        order_id = await _close_order(
             session,
             callback_data.item_id,
             UsedOrderStatus.WAITING,
             UsedOrderStatus.SOLD if sold else UsedOrderStatus.CANCELLED,
-            user.id,
+            callback.from_user.id,
         )
         await session.commit()
-    mark = "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
-    await _mark_order_notices(callback.bot, callback_data.item_id, mark)
+    await _mark_order_notices(
+        callback.bot, _close_mark(sold), order_id=order_id, stick_id=callback_data.item_id
+    )
+    await callback.answer("Подтвердил" if sold else "Отменил")
+
+
+@router.callback_query(ShopCB.filter(F.action.in_({"uo_sale", "uo_cancel"})))
+async def close_order(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    """Новые карточки: в кнопке номер заявки."""
+    if not await _can_close(callback):
+        await callback.answer("Только админ", show_alert=True)
+        return
+    sold = callback_data.action == "uo_sale"
+    async with shop_session_maker() as session:
+        order = await session.get(UsedOrder, callback_data.item_id)
+        if order is None or order.status != UsedOrderStatus.WAITING:
+            await callback.answer("Бронь уже закрыта", show_alert=True)
+            return
+        stick_id = order.stick_id
+        new = UsedStickStatus.SOLD if sold else UsedStickStatus.AVAILABLE
+        if not await _swap_status(session, stick_id, UsedStickStatus.RESERVED, new):
+            await callback.answer("Бронь уже закрыта", show_alert=True)
+            return
+        await _close_order(
+            session,
+            stick_id,
+            UsedOrderStatus.WAITING,
+            UsedOrderStatus.SOLD if sold else UsedOrderStatus.CANCELLED,
+            callback.from_user.id,
+        )
+        await session.commit()
+    await _mark_order_notices(
+        callback.bot, _close_mark(sold), order_id=callback_data.item_id, stick_id=stick_id
+    )
     await callback.answer("Подтвердил" if sold else "Отменил")
 
 
@@ -1000,7 +1044,7 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
         ):
             await callback.answer("Продажи нет", show_alert=True)
             return
-        await _close_order(
+        order_id = await _close_order(
             session,
             callback_data.item_id,
             UsedOrderStatus.SOLD,
@@ -1008,6 +1052,13 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
             callback.from_user.id,
         )
         await session.commit()
+    if order_id is not None:
+        await _mark_order_notices(
+            callback.bot,
+            f"{_close_mark(True)}\n↩️ Продажа отменена, клюшка в колоде",
+            order_id=order_id,
+            stick_id=callback_data.item_id,
+        )
     await callback.answer("Вернул в колоду")
     if callback.message:
         try:

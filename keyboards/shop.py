@@ -48,15 +48,15 @@ def stick_brand_keyboard(brands: list[tuple[int, str]]) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def used_admin_keyboard(stick_id: int) -> InlineKeyboardMarkup:
+def used_admin_keyboard(order_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
         text="Продажа",
-        callback_data=ShopCB(action="used_sale", item_id=stick_id).pack(),
+        callback_data=ShopCB(action="uo_sale", item_id=order_id).pack(),
     )
     builder.button(
         text="Отмена",
-        callback_data=ShopCB(action="used_cancel", item_id=stick_id).pack(),
+        callback_data=ShopCB(action="uo_cancel", item_id=order_id).pack(),
     )
     builder.adjust(2)
     return builder.as_markup()
