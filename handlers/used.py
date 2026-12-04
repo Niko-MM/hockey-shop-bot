@@ -38,6 +38,7 @@ from keyboards.menu import (
     BTN_KIND_PLAYER,
     BTN_REPAIRED,
     BTN_INCOME,
+    BTN_ORDERS,
     BTN_SERVICE,
     BTN_USED_JOURNAL,
     SWITCH_TEXT,
@@ -142,7 +143,7 @@ async def pick_grip(callback: CallbackQuery, callback_data: ShopCB, state: FSMCo
 @router.message(
     UsedStickForm.description,
     F.text,
-    ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL}),
+    ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL, BTN_ORDERS}),
     ~F.text.startswith("/"),
 )
 async def take_description(message: Message, state: FSMContext) -> None:
@@ -562,9 +563,15 @@ async def _remember_notice(
 
 
 async def _send_order(
-    bot, chat_id, stick_id: int, order_id: int, order: str, file_ids: list[str]
+    bot,
+    chat_id,
+    stick_id: int,
+    order_id: int,
+    order: str,
+    file_ids: list[str],
+    title: str = "Новая бронь",
 ) -> None:
-    card = f"Новая бронь\n\n{order}"[:1024]
+    card = f"{title}\n\n{order}"[:1024]
     buttons = used_admin_keyboard(order_id)
     if len(file_ids) > 1:
         media = [
@@ -727,7 +734,7 @@ async def ask_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(
     UsedWriteoff.number,
     F.text,
-    ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL}),
+    ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL, BTN_ORDERS}),
     ~F.text.startswith("/"),
 )
 async def take_writeoff_number(message: Message, state: FSMContext) -> None:
@@ -919,6 +926,113 @@ async def close_order(callback: CallbackQuery, callback_data: ShopCB) -> None:
         callback.bot, _close_mark(sold), order_id=callback_data.item_id, stick_id=stick_id
     )
     await callback.answer("Подтвердил" if sold else "Отменил")
+
+
+ORDERS_LIMIT = 50
+
+
+def _age(created_at: datetime) -> str:
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    minutes = max(0, int((datetime.now(timezone.utc) - created_at).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} мин"
+    if minutes < 60 * 24:
+        return f"{minutes // 60} ч"
+    return f"{minutes // (60 * 24)} д"
+
+
+async def _waiting_orders() -> list[tuple[UsedOrder, UsedStick, Customer | None]]:
+    async with shop_session_maker() as session:
+        rows = (
+            await session.execute(
+                select(UsedOrder, UsedStick, Customer)
+                .join(UsedStick, UsedStick.id == UsedOrder.stick_id)
+                .outerjoin(Customer, Customer.id == UsedOrder.customer_id)
+                .where(
+                    UsedOrder.status == UsedOrderStatus.WAITING,
+                    UsedStick.status == UsedStickStatus.RESERVED,
+                )
+                .order_by(UsedOrder.created_at, UsedOrder.id)
+            )
+        ).all()
+        return [(order, stick, customer) for order, stick, customer in rows]
+
+
+def _orders_view(rows: list[tuple[UsedOrder, UsedStick, Customer | None]]) -> tuple[str, InlineKeyboardMarkup | None]:
+    if not rows:
+        return "Заявок нет.", None
+    builder = InlineKeyboardBuilder()
+    for order, stick, customer in rows[:ORDERS_LIMIT]:
+        grip = GRIP_LABELS.get(stick.grip, stick.grip).lower()
+        label = f"#{stick_code(stick.id)} · {KIND_LABELS.get(stick.kind, stick.kind)} · {grip} · {_age(order.created_at)}"
+        if customer is None:
+            label = f"{label} · ?"
+        builder.button(text=label, callback_data=ShopCB(action="uo_open", item_id=order.id).pack())
+    builder.adjust(1)
+    text = f"Заявок: {len(rows)}"
+    if len(rows) > ORDERS_LIMIT:
+        text = f"{text}. Показаны первые {ORDERS_LIMIT}, старые сверху."
+    else:
+        text = f"{text}. Старые сверху, «?» — покупатель неизвестен."
+    return text, builder.as_markup()
+
+
+@router.message(F.text == BTN_ORDERS)
+async def open_orders(message: Message, state: FSMContext) -> None:
+    if not _is_staff(message.from_user):
+        await message.answer("Нет доступа.", reply_markup=buyer_menu())
+        return
+    await state.clear()
+    text, markup = _orders_view(await _waiting_orders())
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(ShopCB.filter(F.action == "uo_open"))
+async def open_order_card(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    message = callback.message
+    async with shop_session_maker() as session:
+        order = await session.get(UsedOrder, callback_data.item_id)
+        stick = None
+        if order is not None and order.status == UsedOrderStatus.WAITING:
+            stick = await session.scalar(
+                select(UsedStick)
+                .where(UsedStick.id == order.stick_id, UsedStick.status == UsedStickStatus.RESERVED)
+                .options(selectinload(UsedStick.photos))
+            )
+        customer = await session.get(Customer, order.customer_id) if stick and order.customer_id else None
+    if order is None or stick is None:
+        await callback.answer("Бронь уже закрыта", show_alert=True)
+        if message is not None:
+            text, markup = _orders_view(await _waiting_orders())
+            try:
+                await message.edit_text(text, reply_markup=markup)
+            except TelegramBadRequest:
+                pass
+        return
+    await callback.answer()
+    if customer is not None:
+        buyer = customer.name
+        nick = f"@{customer.username}" if customer.username else "не указан"
+    else:
+        buyer, nick = "неизвестен", "не указан"
+    if message is not None:
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+    await _send_order(
+        callback.bot,
+        callback.from_user.id,
+        stick.id,
+        order.id,
+        _used_order_text(stick, buyer, nick),
+        [photo.file_id for photo in stick.photos],
+        title=f"Заявка · ждёт {_age(order.created_at)}",
+    )
 
 
 @router.message(F.text == BTN_USED_JOURNAL)
