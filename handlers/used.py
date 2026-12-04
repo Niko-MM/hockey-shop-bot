@@ -917,6 +917,7 @@ async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
         if stick.status == UsedStickStatus.RESERVED:
             await callback.answer("Сначала сними бронь", show_alert=True)
             return
+        await session.execute(delete(UsedOrderNotice).where(UsedOrderNotice.stick_id == stick.id))
         await session.execute(delete(UsedPhoto).where(UsedPhoto.stick_id == stick.id))
         await session.delete(stick)
         await session.commit()
