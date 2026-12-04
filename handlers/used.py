@@ -832,6 +832,9 @@ async def open_used_journal_menu(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj"))
 async def open_used_journal(callback: CallbackQuery) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
     sticks = await _recent_used()
     text = "Журнал б/у." if sticks else "Журнал б/у пуст."
     await callback.answer()
@@ -854,6 +857,9 @@ async def _send_journal_card(callback: CallbackQuery, stick: UsedStick, *, sale:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_add"))
 async def open_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
     async with shop_session_maker() as session:
         stick = await session.scalar(
             select(UsedStick)
@@ -869,6 +875,9 @@ async def open_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_sale"))
 async def open_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
     async with shop_session_maker() as session:
         stick = await session.scalar(
             select(UsedStick)
@@ -894,6 +903,9 @@ async def journal_back(callback: CallbackQuery) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_del"))
 async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
     async with shop_session_maker() as session:
         stick = await session.get(UsedStick, callback_data.item_id)
         if stick is None:
@@ -918,6 +930,9 @@ async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_unsell"))
 async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
+    if not _is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
     async with shop_session_maker() as session:
         stick = await session.get(UsedStick, callback_data.item_id)
         if stick is None or stick.status != UsedStickStatus.SOLD:
