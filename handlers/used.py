@@ -6,7 +6,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -244,6 +244,16 @@ async def cancel_used(callback: CallbackQuery, state: FSMContext) -> None:
 
 def stick_code(stick_id: int) -> str:
     return f"{stick_id:04d}"
+
+
+async def _swap_status(session, stick_id: int, old: str, new: str) -> bool:
+    """Меняет статус, только если он всё ещё old. Из двух одновременных нажатий проходит одно."""
+    result = await session.execute(
+        update(UsedStick)
+        .where(UsedStick.id == stick_id, UsedStick.status == old)
+        .values(status=new)
+    )
+    return result.rowcount == 1
 
 
 def _deck_caption(stick: UsedStick) -> str:
@@ -615,12 +625,13 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
             .where(UsedStick.id == stick_id)
             .options(selectinload(UsedStick.photos))
         )
-        if stick is None or stick.status != UsedStickStatus.AVAILABLE:
+        if stick is None or not await _swap_status(
+            session, stick.id, UsedStickStatus.AVAILABLE, UsedStickStatus.RESERVED
+        ):
             await state.update_data(deck_stage="deck")
             await message.answer("Эта клюшка уже забронирована.", reply_markup=repaired_deck_menu())
             await _show_deck_card(message, state)
             return
-        stick.status = UsedStickStatus.RESERVED
         await _used_customer(session, message.from_user)
         order = _used_order_text(stick, buyer, nick)
         file_ids = [photo.file_id for photo in stick.photos]
@@ -723,10 +734,11 @@ async def confirm_used_writeoff(callback: CallbackQuery, callback_data: ShopCB) 
         if stick.status == UsedStickStatus.RESERVED:
             await callback.answer("Сначала отмени бронь", show_alert=True)
             return
-        if stick.status != UsedStickStatus.AVAILABLE:
+        if not await _swap_status(
+            session, stick.id, UsedStickStatus.AVAILABLE, UsedStickStatus.WRITTEN_OFF
+        ):
             await callback.answer("Уже не в колоде", show_alert=True)
             return
-        stick.status = UsedStickStatus.WRITTEN_OFF
         code = stick_code(stick.id)
         await session.commit()
     await callback.answer("Списал")
@@ -807,11 +819,10 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
         return
     sold = callback_data.action == "used_sale"
     async with shop_session_maker() as session:
-        stick = await session.get(UsedStick, callback_data.item_id)
-        if stick is None or stick.status != UsedStickStatus.RESERVED:
+        new = UsedStickStatus.SOLD if sold else UsedStickStatus.AVAILABLE
+        if not await _swap_status(session, callback_data.item_id, UsedStickStatus.RESERVED, new):
             await callback.answer("Бронь уже закрыта", show_alert=True)
             return
-        stick.status = UsedStickStatus.SOLD if sold else UsedStickStatus.AVAILABLE
         await session.commit()
     mark = "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
     await _mark_order_notices(callback.bot, callback_data.item_id, mark)
@@ -935,11 +946,11 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
-        stick = await session.get(UsedStick, callback_data.item_id)
-        if stick is None or stick.status != UsedStickStatus.SOLD:
+        if not await _swap_status(
+            session, callback_data.item_id, UsedStickStatus.SOLD, UsedStickStatus.AVAILABLE
+        ):
             await callback.answer("Продажи нет", show_alert=True)
             return
-        stick.status = UsedStickStatus.AVAILABLE
         await session.commit()
     await callback.answer("Вернул в колоду")
     if callback.message:
