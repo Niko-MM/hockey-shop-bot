@@ -3,7 +3,7 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject
 
-from db.engine import async_session_maker
+from db.shop_engine import shop_session_maker
 
 
 class DbSessionMiddleware(BaseMiddleware):
@@ -13,7 +13,7 @@ class DbSessionMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        async with async_session_maker() as session:
+        async with shop_session_maker() as session:
             data["session"] = session
             try:
                 result = await handler(event, data)

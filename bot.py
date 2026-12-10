@@ -6,7 +6,6 @@ from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import settings
-from db import init_db
 from db.shop_engine import init_shop_db
 from handlers.common import router as common_router
 from handlers.income import router as income_router
@@ -23,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 async def main() -> None:
-    await init_db()
     await init_shop_db()
 
     bot = Bot(token=settings.bot_token)
