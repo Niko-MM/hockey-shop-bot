@@ -1,0 +1,257 @@
+"""Кабинет каталога: удаление категории, скрытие и фото модели."""
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, select
+
+from db.shop_models import (
+    AttributeValue,
+    Brand,
+    Category,
+    CategoryAttribute,
+    Customer,
+    ProductModel,
+    ReservationStatus,
+    ShopBatch,
+    ShopCity,
+    ShopReservation,
+    Variant,
+    VariantValue,
+)
+from repositories.catalog_admin import CatalogAdmin, CategoryInUseError, CategoryView, ModelView
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _category(session, name: str) -> Category:
+    category = await session.scalar(select(Category).where(Category.name == name))
+    assert category is not None
+    return category
+
+
+async def _present(session, model, row_id: int) -> bool:
+    found = await session.scalar(select(model.id).where(model.id == row_id))
+    return found is not None
+
+
+async def _linked(
+    session,
+    category: Category,
+    *,
+    remaining: int = 4,
+) -> tuple[Brand, ProductModel, Variant, ShopBatch, int]:
+    """Модель, вариант, значение поля и партия. Бронь не создаёт."""
+    brand = Brand(name="Bauer")
+    city = ShopCity(name="Казань")
+    session.add_all([brand, city])
+    await session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Flylite")
+    session.add(model)
+    await session.flush()
+    variant = Variant(model_id=model.id, signature="m")
+    session.add(variant)
+    await session.flush()
+    attribute = await session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Размер",
+        )
+    )
+    assert attribute is not None
+    value = AttributeValue(attribute_id=attribute.id, value="M")
+    session.add(value)
+    await session.flush()
+    session.add(
+        VariantValue(variant_id=variant.id, attribute_id=attribute.id, value_id=value.id)
+    )
+    batch = ShopBatch(
+        variant_id=variant.id,
+        city_id=city.id,
+        sell_price=Decimal("15000.00"),
+        quantity_in=remaining,
+        remaining_quantity=remaining,
+    )
+    session.add(batch)
+    await session.flush()
+    return brand, model, variant, batch, value.id
+
+
+def _reserve(
+    batch: ShopBatch,
+    customer: Customer,
+    status: ReservationStatus,
+    *,
+    quantity: int = 1,
+) -> ShopReservation:
+    return ShopReservation(
+        batch_id=batch.id,
+        customer_id=customer.id,
+        quantity=quantity,
+        unit_price=Decimal(batch.sell_price),
+        status=status,
+    )
+
+
+async def _view(admin: CatalogAdmin, category_id: int) -> CategoryView:
+    rows = await admin.categories()
+    return next(row for row in rows if row.id == category_id)
+
+
+async def test_delete_empty_category(shop_session):
+    """Пустая категория удаляется. Без броней уходят и модели с партиями."""
+    empty = await _category(shop_session, "Коньки")
+    stocked = await _category(shop_session, "Нагрудники")
+    brand, model, variant, batch, value_id = await _linked(shop_session, stocked)
+    link_id = await shop_session.scalar(
+        select(VariantValue.id).where(VariantValue.variant_id == variant.id)
+    )
+    assert link_id is not None
+    empty_id = empty.id
+    stocked_id = stocked.id
+    brand_id = brand.id
+    model_id = model.id
+    variant_id = variant.id
+    batch_id = batch.id
+    admin = CatalogAdmin(shop_session)
+
+    await admin.delete_category(empty_id)
+    await admin.delete_category(stocked_id)
+
+    assert not await _present(shop_session, Category, empty_id)
+    assert not await _present(shop_session, Category, stocked_id)
+    assert not await _present(shop_session, ProductModel, model_id)
+    assert not await _present(shop_session, Variant, variant_id)
+    assert not await _present(shop_session, VariantValue, link_id)
+    assert not await _present(shop_session, AttributeValue, value_id)
+    assert not await _present(shop_session, ShopBatch, batch_id)
+    assert await _present(shop_session, Brand, brand_id)
+    for category_id in (empty_id, stocked_id):
+        left = await shop_session.scalar(
+            select(func.count())
+            .select_from(CategoryAttribute)
+            .where(CategoryAttribute.category_id == category_id)
+        )
+        assert int(left or 0) == 0
+    sticks = await _category(shop_session, "Клюшки")
+    stick_fields = await shop_session.scalar(
+        select(func.count())
+        .select_from(CategoryAttribute)
+        .where(CategoryAttribute.category_id == sticks.id)
+    )
+    assert int(stick_fields or 0) == 4
+
+
+async def test_delete_category_raises_when_reserved(shop_session):
+    """Отменённая бронь тоже держит партию: категорию не удаляем."""
+    category = await _category(shop_session, "Щитки")
+    _brand, model, variant, batch, value_id = await _linked(shop_session, category)
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    reservation = _reserve(batch, customer, ReservationStatus.CANCELLED)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    assert await _view(admin, category.id) == CategoryView(
+        id=category.id,
+        name="Щитки",
+        section="gear",
+        is_hidden=False,
+        model_count=1,
+        free_count=4,
+    )
+
+    with pytest.raises(CategoryInUseError, match="Скрой") as caught:
+        await admin.delete_category(category.id)
+
+    assert caught.value.category_id == category.id
+    assert await _present(shop_session, Category, category.id)
+    assert await _present(shop_session, ProductModel, model.id)
+    assert await _present(shop_session, Variant, variant.id)
+    assert await _present(shop_session, AttributeValue, value_id)
+    assert await _present(shop_session, ShopBatch, batch.id)
+    assert await _present(shop_session, ShopReservation, reservation.id)
+    hidden = await shop_session.scalar(
+        select(Category.is_hidden).where(Category.id == category.id)
+    )
+    assert hidden is False
+
+
+async def test_set_hidden_keeps_products(shop_session):
+    category = await _category(shop_session, "Термо")
+    _brand, model, _variant, batch, _value_id = await _linked(
+        shop_session,
+        category,
+        remaining=5,
+    )
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    reservation = _reserve(batch, customer, ReservationStatus.WAITING, quantity=2)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    shown = CategoryView(
+        id=category.id,
+        name="Термо",
+        section="gear",
+        is_hidden=False,
+        model_count=1,
+        free_count=3,
+    )
+    assert await _view(admin, category.id) == shown
+
+    await admin.set_hidden(category.id, True)
+
+    assert await _view(admin, category.id) == CategoryView(
+        id=category.id,
+        name="Термо",
+        section="gear",
+        is_hidden=True,
+        model_count=1,
+        free_count=3,
+    )
+    assert await _present(shop_session, ProductModel, model.id)
+    assert await _present(shop_session, ShopBatch, batch.id)
+    assert await _present(shop_session, ShopReservation, reservation.id)
+    remaining = await shop_session.scalar(
+        select(ShopBatch.remaining_quantity).where(ShopBatch.id == batch.id)
+    )
+    assert remaining == 5
+    assert len(await admin.categories()) == 10
+
+    await admin.set_hidden(category.id, False)
+
+    assert await _view(admin, category.id) == shown
+
+
+async def test_set_and_clear_photo(shop_session):
+    category = await _category(shop_session, "Шлемы")
+    brand = Brand(name="Bauer")
+    shop_session.add(brand)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Flylite")
+    shop_session.add(model)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    bare = ModelView(id=model.id, brand_name="Bauer", name="Flylite", has_photo=False)
+    assert await admin.models(category.id) == [bare]
+
+    await admin.set_photo(model.id, "AgAC_flylite")
+
+    saved = await shop_session.scalar(
+        select(ProductModel.photo_file_id).where(ProductModel.id == model.id)
+    )
+    assert saved == "AgAC_flylite"
+    assert await admin.models(category.id) == [
+        ModelView(id=model.id, brand_name="Bauer", name="Flylite", has_photo=True)
+    ]
+
+    await admin.clear_photo(model.id)
+
+    saved = await shop_session.scalar(
+        select(ProductModel.photo_file_id).where(ProductModel.id == model.id)
+    )
+    assert saved is None
+    assert await admin.models(category.id) == [bare]
