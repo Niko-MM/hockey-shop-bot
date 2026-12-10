@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message
 from sqlalchemy import delete, select, update
@@ -22,7 +22,6 @@ from db.shop_models import (
     UsedStick,
     UsedStickStatus,
 )
-from handlers.shop import _is_channel_admin
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
 from keyboards.menu import (
@@ -50,8 +49,12 @@ from keyboards.menu import (
     repaired_kind_menu,
 )
 from keyboards.service import service_menu
+from services.notify import StaffNotifier
 from states.used import UsedStickForm, UsedWriteoff
+from utils.access import IsStaff, Role, RoleResolver
+
 router = Router()
+_staff = IsStaff()
 
 KIND_PLAYER = "player"
 KIND_GOALIE = "goalie"
@@ -627,11 +630,15 @@ async def _mark_order_notices(bot, mark: str, *, order_id: int | None, stick_id:
 async def _notify_used_admins(
     bot, stick_id: int, order_id: int, order: str, file_ids: list[str]
 ) -> None:
-    for admin_id in settings.admin_ids:
-        try:
-            await _send_order(bot, admin_id, stick_id, order_id, order, file_ids)
-        except (TelegramForbiddenError, TelegramBadRequest):
-            continue
+    """Карточка брони владельцам и админам. Кто не нажал /start — пропускается."""
+    card = f"Новая бронь\n\n{order}"[:1024]
+    buttons = used_admin_keyboard(order_id)
+    async with shop_session_maker() as session:
+        delivered = await StaffNotifier(bot, session).send(card, buttons, file_ids)
+    # У альбома кнопки на отдельном сообщении, в карточке его текст и правят при закрытии.
+    body = "Продажа или отмена." if len(file_ids) > 1 else card
+    for chat_id, message_id, kind in delivered:
+        await _remember_notice(stick_id, order_id, chat_id, message_id, kind, body)
 
 
 @router.message(F.text == BTN_DECK_RESERVE)
@@ -719,13 +726,24 @@ def _writeoff_keyboard(stick_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def _is_staff(user) -> bool:
-    return user is not None and settings.is_admin(user.id)
+async def _staff_user(event: Message | CallbackQuery) -> bool:
+    """Списание и заявки: владелец или админ. Сессия закрывается до записи в базу."""
+    async with shop_session_maker() as session:
+        return await _staff(event, session)
+
+
+async def _role_allows(user_id: int | None) -> bool:
+    """Журнал б/у и закрытие заявок: владелец или админ из таблицы."""
+    if user_id is None:
+        return False
+    async with shop_session_maker() as session:
+        role = await RoleResolver.role_of(session, user_id)
+    return role in {Role.OWNER, Role.ADMIN}
 
 
 @router.callback_query(ShopCB.filter(F.action == "woff"))
 async def ask_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _staff_user(callback):
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(UsedWriteoff.number)
@@ -741,7 +759,7 @@ async def ask_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
     ~F.text.startswith("/"),
 )
 async def take_writeoff_number(message: Message, state: FSMContext) -> None:
-    if not _is_staff(message.from_user):
+    if not await _staff_user(message):
         await state.clear()
         await message.answer("Нет доступа.", reply_markup=buyer_menu())
         return
@@ -777,7 +795,7 @@ async def take_writeoff_number(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "woff_yes"))
 async def confirm_used_writeoff(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _staff_user(callback):
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
@@ -863,13 +881,6 @@ async def _recent_used() -> list[tuple[int, str, str, str]]:
         return [(row.id, row.kind, row.grip, row.status) for row in rows]
 
 
-async def _can_close(callback: CallbackQuery) -> bool:
-    user = callback.from_user
-    return user is not None and (
-        settings.is_admin(user.id) or await _is_channel_admin(callback.bot, user.id)
-    )
-
-
 def _close_mark(sold: bool) -> str:
     return "✅ Заказ подтвержден" if sold else "❌ Заказ отменен"
 
@@ -877,7 +888,8 @@ def _close_mark(sold: bool) -> str:
 @router.callback_query(ShopCB.filter(F.action.in_({"used_sale", "used_cancel"})))
 async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
     """Старые карточки: в кнопке номер клюшки, заявку ищем по нему."""
-    if not await _can_close(callback):
+    user = callback.from_user
+    if not await _role_allows(user.id if user else None):
         await callback.answer("Только админ", show_alert=True)
         return
     sold = callback_data.action == "used_sale"
@@ -903,7 +915,8 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
 @router.callback_query(ShopCB.filter(F.action.in_({"uo_sale", "uo_cancel"})))
 async def close_order(callback: CallbackQuery, callback_data: ShopCB) -> None:
     """Новые карточки: в кнопке номер заявки."""
-    if not await _can_close(callback):
+    user = callback.from_user
+    if not await _role_allows(user.id if user else None):
         await callback.answer("Только админ", show_alert=True)
         return
     sold = callback_data.action == "uo_sale"
@@ -983,7 +996,7 @@ def _orders_view(rows: list[tuple[UsedOrder, UsedStick, Customer | None]]) -> tu
 
 @router.message(F.text == BTN_ORDERS)
 async def open_orders(message: Message, state: FSMContext) -> None:
-    if not _is_staff(message.from_user):
+    if not await _staff_user(message):
         await message.answer("Нет доступа.", reply_markup=buyer_menu())
         return
     await state.clear()
@@ -993,7 +1006,7 @@ async def open_orders(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uo_open"))
 async def open_order_card(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _staff_user(callback):
         await callback.answer("Нет доступа", show_alert=True)
         return
     message = callback.message
@@ -1041,7 +1054,7 @@ async def open_order_card(callback: CallbackQuery, callback_data: ShopCB) -> Non
 @router.message(F.text == BTN_USED_JOURNAL)
 async def open_used_journal_menu(message: Message, state: FSMContext) -> None:
     user = message.from_user
-    if user is None or not settings.is_admin(user.id):
+    if not await _role_allows(user.id if user else None):
         await message.answer("Нет доступа.", reply_markup=buyer_menu())
         return
     await state.clear()
@@ -1052,7 +1065,7 @@ async def open_used_journal_menu(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj"))
 async def open_used_journal(callback: CallbackQuery) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _role_allows(callback.from_user.id if callback.from_user else None):
         await callback.answer("Нет доступа", show_alert=True)
         return
     sticks = await _recent_used()
@@ -1077,7 +1090,7 @@ async def _send_journal_card(callback: CallbackQuery, stick: UsedStick, *, sale:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_add"))
 async def open_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _role_allows(callback.from_user.id if callback.from_user else None):
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
@@ -1095,7 +1108,7 @@ async def open_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_sale"))
 async def open_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _role_allows(callback.from_user.id if callback.from_user else None):
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
@@ -1123,7 +1136,7 @@ async def journal_back(callback: CallbackQuery) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_del"))
 async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _role_allows(callback.from_user.id if callback.from_user else None):
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
@@ -1152,7 +1165,7 @@ async def delete_added(callback: CallbackQuery, callback_data: ShopCB) -> None:
 
 @router.callback_query(ShopCB.filter(F.action == "uj_unsell"))
 async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not _is_staff(callback.from_user):
+    if not await _role_allows(callback.from_user.id if callback.from_user else None):
         await callback.answer("Нет доступа", show_alert=True)
         return
     async with shop_session_maker() as session:
