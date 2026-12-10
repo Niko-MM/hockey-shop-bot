@@ -1,4 +1,4 @@
-"""Кабинет владельца: админы и импорт каталога из таблицы."""
+"""Кабинет владельца: админы, импорт каталога, категории и фото моделей."""
 
 import asyncio
 
@@ -10,20 +10,26 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.shop_models import ShopAdmin, ShopCity
+from db.shop_models import Brand, Category, ProductModel, ShopAdmin, ShopCity
 from keyboards.callbacks import OwnerCB
 from keyboards.menu import BTN_CABINET
 from keyboards.owner import (
     admins_keyboard,
     cabinet_menu,
+    categories_keyboard,
+    category_delete_keyboard,
     import_confirm_keyboard,
     import_sections_keyboard,
+    photo_actions_keyboard,
+    photo_categories_keyboard,
+    photo_models_keyboard,
 )
 from repositories.admins import AdminRepository
+from repositories.catalog_admin import CatalogAdmin, CategoryInUseError, CategoryView
 from repositories.catalog_writer import CatalogWriter
 from services.import_schema import AccessoriesSchema, GearSchema, SticksSchema
 from services.sheet_import import ImportPreview, SheetImporter
-from states.owner import AddAdmin, SheetImport
+from states.owner import AddAdmin, AttachPhoto, SheetImport
 from utils.access import IsOwner
 from utils.sheet import fetch_csv
 
@@ -144,6 +150,65 @@ async def _show_text(
         if "message is not modified" in str(exc).lower():
             return
         await message.answer(text, reply_markup=markup)
+
+
+def _categories_text(rows: list[CategoryView]) -> str:
+    if not rows:
+        return "Категорий пока нет."
+    lines = ["Категории", ""]
+    for row in rows:
+        mark = "скрыта" if row.is_hidden else "✓"
+        lines.append(f"{mark} {row.name} · моделей {row.model_count} · свободно {row.free_count}")
+    return "\n".join(lines)
+
+
+async def _categories_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]:
+    rows = await CatalogAdmin(session).categories()
+    keyboard_rows = [(row.id, row.name, row.is_hidden) for row in rows]
+    return _categories_text(rows), categories_keyboard(keyboard_rows)
+
+
+async def _photo_categories_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]:
+    rows = await CatalogAdmin(session).categories()
+    labels = [(row.id, f"{row.name} · скрыта" if row.is_hidden else row.name) for row in rows]
+    text = "Выбери категорию." if rows else "Категорий пока нет."
+    return text, photo_categories_keyboard(labels)
+
+
+async def _models_view(
+    session: AsyncSession,
+    category_id: int,
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    category = await session.get(Category, category_id)
+    if category is None:
+        return None
+    models = await CatalogAdmin(session).models(category_id)
+    keyboard_rows = [(item.id, f"{item.brand_name} {item.name}", item.has_photo) for item in models]
+    if keyboard_rows:
+        text = category.name
+    else:
+        text = f"В «{category.name}» нет моделей."
+    return text, photo_models_keyboard(keyboard_rows)
+
+
+async def _model_title(session: AsyncSession, model: ProductModel) -> str:
+    brand = await session.get(Brand, model.brand_id)
+    if brand is None:
+        return model.name
+    return f"{brand.name} {model.name}"
+
+
+async def _ask_model_photo(
+    message: Message,
+    state: FSMContext,
+    model_id: int,
+    *,
+    replace: bool,
+) -> None:
+    await state.set_state(AttachPhoto.photo)
+    await state.update_data(model_id=model_id)
+    text = "Пришли новый снимок." if replace else "Пришли снимок."
+    await message.answer(text)
 
 
 @router.message(F.text == BTN_CABINET)
@@ -322,3 +387,236 @@ async def apply_sheet(
 @router.callback_query(OwnerCB.filter(F.action == "apply"))
 async def apply_without_preview(callback: CallbackQuery) -> None:
     await callback.answer("Сначала посмотри превью листа.", show_alert=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "categories"))
+async def show_categories(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    text, markup = await _categories_view(session)
+    await _show_text(message, text, markup, edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action.in_({"cat_hide", "cat_show"})))
+async def toggle_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    hidden = callback_data.action == "cat_hide"
+    await CatalogAdmin(session).set_hidden(callback_data.item_id, hidden)
+    await callback.answer("Скрыл" if hidden else "Показал")
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    text, markup = await _categories_view(session)
+    await _show_text(message, text, markup, edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "cat_del"))
+async def ask_delete_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    message = callback.message
+    category = await session.get(Category, callback_data.item_id)
+    if category is None:
+        await callback.answer("Этой категории уже нет.", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = await _categories_view(session)
+            await _show_text(message, text, markup, edit=True)
+        return
+    if not isinstance(message, Message):
+        await callback.answer(f"Удалить «{category.name}»?", show_alert=True)
+        return
+    await callback.answer()
+    await _show_text(
+        message,
+        f"Удалить категорию «{category.name}»? Модели и остатки пропадут.",
+        category_delete_keyboard(category.id),
+        edit=True,
+    )
+
+
+@router.callback_query(OwnerCB.filter(F.action == "cat_ok"))
+async def confirm_delete_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    message = callback.message
+    try:
+        await CatalogAdmin(session).delete_category(callback_data.item_id)
+    except CategoryInUseError as exc:
+        if not isinstance(message, Message):
+            await callback.answer(str(exc), show_alert=True)
+            return
+        await callback.answer()
+        text, markup = await _categories_view(session)
+        await _show_text(message, f"{exc}\n\n{text}", markup, edit=True)
+        return
+    await callback.answer("Удалил")
+    if not isinstance(message, Message):
+        return
+    text, markup = await _categories_view(session)
+    await _show_text(message, text, markup, edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "photos"))
+async def open_photos(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    if callback_data.item_id:
+        view = await _models_view(session, callback_data.item_id)
+        if view is None:
+            text, markup = await _photo_categories_view(session)
+            await _show_text(message, f"Этой категории уже нет.\n\n{text}", markup, edit=True)
+            return
+        text, markup = view
+        await _show_text(message, text, markup, edit=True)
+        return
+    text, markup = await _photo_categories_view(session)
+    await _show_text(message, text, markup, edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "photo"))
+async def open_model_photo(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    message = callback.message
+    model = await session.get(ProductModel, callback_data.item_id)
+    if model is None:
+        await state.clear()
+        await callback.answer("Этой модели уже нет.", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = await _photo_categories_view(session)
+            await _show_text(message, text, markup, edit=True)
+        return
+    if not model.photo_file_id:
+        if not isinstance(message, Message):
+            await state.set_state(AttachPhoto.photo)
+            await state.update_data(model_id=model.id)
+            await callback.answer("Пришли снимок.", show_alert=True)
+            return
+        await callback.answer()
+        await _ask_model_photo(message, state, model.id, replace=False)
+        return
+    await state.clear()
+    if not isinstance(message, Message):
+        await callback.answer()
+        return
+    await callback.answer()
+    title = await _model_title(session, model)
+    markup = photo_actions_keyboard(model.id, model.category_id)
+    try:
+        await message.answer_photo(model.photo_file_id, caption=title, reply_markup=markup)
+    except TelegramBadRequest:
+        await message.answer(f"Снимок не открылся.\n{title}", reply_markup=markup)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "photo_new"))
+async def ask_replace_photo(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+) -> None:
+    if callback_data.item_id <= 0:
+        await callback.answer("Сначала выбери модель.", show_alert=True)
+        return
+    message = callback.message
+    if not isinstance(message, Message):
+        await state.set_state(AttachPhoto.photo)
+        await state.update_data(model_id=callback_data.item_id)
+        await callback.answer("Пришли новый снимок.", show_alert=True)
+        return
+    await callback.answer()
+    await _ask_model_photo(message, state, callback_data.item_id, replace=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "photo_clear"))
+async def clear_model_photo(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    message = callback.message
+    model = await session.get(ProductModel, callback_data.item_id)
+    if model is None:
+        await callback.answer("Этой модели уже нет.", show_alert=True)
+        return
+    category_id = model.category_id
+    await CatalogAdmin(session).clear_photo(model.id)
+    view = await _models_view(session, category_id)
+    if view is None:
+        text, markup = await _photo_categories_view(session)
+    else:
+        text, markup = view
+    await callback.answer("Фото убрано")
+    if not isinstance(message, Message):
+        return
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    await message.answer(f"Фото убрано.\n\n{text}", reply_markup=markup)
+
+
+@router.message(AttachPhoto.photo, F.photo)
+async def save_model_photo(
+    message: Message,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    data = await state.get_data()
+    model_id = data.get("model_id")
+    if not isinstance(model_id, int) or model_id <= 0:
+        await state.clear()
+        await message.answer("Сначала выбери модель.", reply_markup=cabinet_menu())
+        return
+    model = await session.get(ProductModel, model_id)
+    if model is None:
+        await state.clear()
+        await message.answer("Этой модели уже нет.", reply_markup=cabinet_menu())
+        return
+    file_id = message.photo[-1].file_id
+    await CatalogAdmin(session).set_photo(model.id, file_id)
+    await state.clear()
+    title = await _model_title(session, model)
+    caption = f"Фото привязано.\n{title}"
+    markup = photo_actions_keyboard(model.id, model.category_id)
+    try:
+        await message.answer_photo(file_id, caption=caption, reply_markup=markup)
+    except TelegramBadRequest:
+        await message.answer(caption, reply_markup=markup)
+
+
+@router.message(AttachPhoto.photo)
+async def photo_required(message: Message) -> None:
+    await message.answer("Пришли снимок.")

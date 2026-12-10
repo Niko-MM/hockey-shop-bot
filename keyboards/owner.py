@@ -6,8 +6,11 @@ admins, import, categories, photos — пункты кабинета (подпи
 adm_del (item_id = telegram_id), adm_add — админы;
 sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
-cat_hide, cat_show, cat_del (item_id = id категории);
-photo (item_id = id модели).
+cat_hide, cat_show — видимость категории;
+cat_del — спросить удаление, cat_ok — удалить (item_id = id категории);
+photos с item_id — модели этой категории;
+photo (item_id = id модели) — снимок модели;
+photo_new — ждать новый снимок, photo_clear — убрать снимок.
 """
 
 from __future__ import annotations
@@ -132,4 +135,49 @@ def photo_models_keyboard(rows: Sequence[tuple[int, str, bool]]) -> InlineKeyboa
         )
     _back(builder)
     builder.adjust(1)
+    return builder.as_markup()
+
+
+def photo_categories_keyboard(rows: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:
+    """Строка — (category_id, подпись). Выбор категории перед списком моделей."""
+    builder = InlineKeyboardBuilder()
+    for category_id, label in rows:
+        builder.button(
+            text=_clip(label),
+            callback_data=OwnerCB(action="photos", item_id=category_id).pack(),
+        )
+    _back(builder)
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def category_delete_keyboard(category_id: int) -> InlineKeyboardMarkup:
+    """«Удалить» подтверждает, «Отмена» возвращает к списку категорий."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Удалить",
+        callback_data=OwnerCB(action="cat_ok", item_id=category_id).pack(),
+    )
+    builder.button(text="Отмена", callback_data=OwnerCB(action="categories").pack())
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+def photo_actions_keyboard(model_id: int, category_id: int) -> InlineKeyboardMarkup:
+    """«Заменить» ждёт новый снимок, «Убрать» снимает текущий."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Заменить",
+        callback_data=OwnerCB(action="photo_new", item_id=model_id).pack(),
+    )
+    builder.button(
+        text="Убрать",
+        callback_data=OwnerCB(action="photo_clear", item_id=model_id).pack(),
+    )
+    builder.button(
+        text="« Модели",
+        callback_data=OwnerCB(action="photos", item_id=category_id).pack(),
+    )
+    _back(builder)
+    builder.adjust(2, 1, 1)
     return builder.as_markup()
