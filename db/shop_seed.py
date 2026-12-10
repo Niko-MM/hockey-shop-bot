@@ -1,10 +1,7 @@
-import sqlite3
-from pathlib import Path
-
-from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
     AttributeValue,
@@ -14,7 +11,6 @@ from db.shop_models import (
     ProductModel,
     ShopBatch,
     ShopCity,
-    ShopReservation,
     Variant,
     VariantValue,
 )
@@ -194,92 +190,3 @@ async def seed_shop_preview(session: AsyncSession) -> None:
     tape = await _model(session, accessories, ccm, "Лента")
     variant = await _variant(session, tape, [])
     await _batch(session, variant, city, "500", 10)
-
-
-STICK_BRANDS = {
-    "Recharge": "CCM",
-    "Vision 2": "CCM",
-    "Unleashed": "CCM",
-    "Ghost": "CCM",
-    "Jet Speed 9": "CCM",
-    "Trigger 10": "CCM",
-    "Pulse 2": "Bauer",
-    "Pulse": "Bauer",
-    "Fuse": "Bauer",
-    "Flylite": "Bauer",
-    "9x4": "True",
-}
-
-
-async def import_demo_sticks(session: AsyncSession, bot_db: Path) -> int:
-    """Переносит остатки клюшек из демо-базы. Учебный Recharge перед этим удаляется."""
-    sticks = await session.scalar(select(Category).where(Category.name == "Клюшки"))
-    if sticks is None:
-        return 0
-    model_ids = select(ProductModel.id).where(ProductModel.category_id == sticks.id)
-    variant_ids = select(Variant.id).where(Variant.model_id.in_(model_ids))
-    batch_ids = select(ShopBatch.id).where(ShopBatch.variant_id.in_(variant_ids))
-    await session.execute(delete(ShopReservation).where(ShopReservation.batch_id.in_(batch_ids)))
-    await session.execute(delete(ShopBatch).where(ShopBatch.variant_id.in_(variant_ids)))
-    await session.execute(delete(VariantValue).where(VariantValue.variant_id.in_(variant_ids)))
-    await session.execute(delete(Variant).where(Variant.model_id.in_(model_ids)))
-    await session.execute(delete(ProductModel).where(ProductModel.category_id == sticks.id))
-    await session.flush()
-
-    city = await session.scalar(select(ShopCity).where(ShopCity.name == "Магазин"))
-    if city is None:
-        city = ShopCity(name="Магазин")
-        session.add(city)
-        await session.flush()
-    attrs = {
-        item.name: item
-        for item in (
-            await session.execute(
-                select(CategoryAttribute).where(CategoryAttribute.category_id == sticks.id)
-            )
-        )
-        .scalars()
-        .all()
-    }
-    brands = {name: await _brand(session, name) for name in ("CCM", "Bauer", "True")}
-    demo = sqlite3.connect(bot_db)
-    demo.row_factory = sqlite3.Row
-    rows = demo.execute(
-        """
-        SELECT mo.name AS model, co.name AS color, co.is_default AS is_default,
-               fl.value AS flex, cu.name AS curve, gr.name AS grip,
-               b.purchase_price AS price, SUM(b.remaining_quantity) AS qty
-        FROM batches b
-        JOIN products p ON p.id = b.product_id
-        JOIN models mo ON mo.id = p.model_id
-        JOIN color_options co ON co.id = p.color_id
-        JOIN flex_options fl ON fl.id = p.flex_id
-        JOIN curve_options cu ON cu.id = p.curve_id
-        JOIN grip_options gr ON gr.id = p.grip_id
-        WHERE b.remaining_quantity > 0
-        GROUP BY mo.name, co.name, co.is_default, fl.value, cu.name, gr.name, b.purchase_price
-        """
-    ).fetchall()
-    demo.close()
-
-    imported = 0
-    for row in rows:
-        brand_name = STICK_BRANDS.get(row["model"])
-        if brand_name is None or row["qty"] <= 0:
-            continue
-        model = await _model(session, sticks, brands[brand_name], row["model"])
-        grip = await _value(session, attrs["Хват"], row["grip"])
-        flex = await _value(session, attrs["Флекс"], str(row["flex"]))
-        curve = await _value(session, attrs["Загиб"], row["curve"])
-        pairs = [
-            (attrs["Хват"].id, grip.id),
-            (attrs["Флекс"].id, flex.id),
-            (attrs["Загиб"].id, curve.id),
-        ]
-        if not row["is_default"]:
-            color = await _value(session, attrs["Цвет"], row["color"])
-            pairs.append((attrs["Цвет"].id, color.id))
-        variant = await _variant(session, model, pairs)
-        await _batch(session, variant, city, str(row["price"]), int(row["qty"]))
-        imported += int(row["qty"])
-    return imported
