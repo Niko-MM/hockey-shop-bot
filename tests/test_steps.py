@@ -1,0 +1,128 @@
+"""Шаги витрины: кнопки группируют штуки, флекс идёт числом."""
+
+from services.catalog.selection import Selection
+from services.catalog.steps import AttributeStep, BrandStep, ModelStep, QtyStep
+from services.catalog.stock import StockItem
+
+
+def _item(**overrides) -> StockItem:
+    data = {
+        "batch_id": 1,
+        "category_id": 10,
+        "category_name": "Клюшки",
+        "brand_id": 1,
+        "brand_name": "CCM",
+        "model_id": 10,
+        "model_name": "JetSpeed",
+        "photo_file_id": None,
+        "values": {},
+        "free": 1,
+        "price": 15000,
+    }
+    data.update(overrides)
+    return StockItem(**data)
+
+
+def test_options_group_and_count_pieces():
+    """Одинаковая фирма и модель — одна кнопка, free суммируется. Чужие остаются отдельно."""
+    items = [
+        _item(batch_id=1, free=2),
+        _item(batch_id=2, free=3),
+        _item(
+            batch_id=3,
+            brand_id=2,
+            brand_name="Bauer",
+            model_id=11,
+            model_name="Flylite",
+            free=4,
+        ),
+    ]
+
+    brands = BrandStep().options(items)
+    assert [(option.id, option.title) for option in brands] == [
+        (2, "Bauer · 4"),
+        (1, "CCM · 5"),
+    ]
+
+    models = ModelStep().options(items[:2])
+    assert [(option.id, option.title) for option in models] == [(10, "JetSpeed · 5")]
+
+
+def test_flex_options_sort_as_numbers():
+    """Флекс: 65, 70, 75, 85, потом 100. Строковая сортировка поставила бы 100 раньше 85."""
+    flex = AttributeStep(5, "Флекс")
+    items = [
+        _item(batch_id=1, free=1, values={5: (85, "Флекс", "85")}),
+        _item(batch_id=2, free=2, values={5: (70, "Флекс", "70")}),
+        _item(batch_id=3, free=1, values={5: (65, "Флекс", "65")}),
+        _item(batch_id=4, free=1, values={5: (75, "Флекс", "75")}),
+        _item(batch_id=5, free=2, values={5: (70, "Флекс", "70")}),
+        _item(batch_id=6, free=1, values={5: (100, "Флекс", "100")}),
+        _item(batch_id=7, free=1, values={5: (7075, "Флекс", "70/75")}),
+    ]
+
+    options = flex.options(items)
+
+    assert [option.title for option in options] == [
+        "65 · 1",
+        "70 · 4",
+        "75 · 1",
+        "85 · 1",
+        "100 · 1",
+        "70/75 · 1",
+    ]
+    assert flex.question(Selection(section="sticks"), items) == "JetSpeed. Какой флекс?"
+
+
+def test_other_attribute_sorts_by_name():
+    """Хват не число: кнопки по имени, штуки тоже складываются."""
+    grip = AttributeStep(3, "Хват")
+    items = [
+        _item(batch_id=1, free=2, values={3: (30, "Хват", "Правый")}),
+        _item(batch_id=2, free=1, values={3: (31, "Хват", "Левый")}),
+        _item(batch_id=3, free=4, values={3: (30, "Хват", "Правый")}),
+    ]
+
+    assert [(option.id, option.title) for option in grip.options(items)] == [
+        (31, "Левый · 1"),
+        (30, "Правый · 6"),
+    ]
+
+
+def test_apply_marks_step_done():
+    """apply пишет ключ шага. auto=True попадает в Selection.auto, повторно шаг уже выполнен."""
+    selection = Selection(section="sticks")
+    brand = BrandStep()
+    assert not brand.is_done(selection)
+
+    brand.apply(selection, 4, auto=True)
+
+    assert brand.is_done(selection)
+    assert selection.brand_id == 4
+    assert selection.auto == {"brand"}
+
+    flex = AttributeStep(5, "Флекс")
+    flex.apply(selection, 50)
+    assert flex.is_done(selection)
+    assert selection.picked == [(5, 50)]
+    assert "attr:5" not in selection.auto
+
+
+def test_qty_is_capped_by_max_and_stock():
+    """Клюшек не больше 3 и не больше free. Без потолка кнопки идут до остатка."""
+    sticks = [_item(batch_id=1, free=2), _item(batch_id=2, free=8)]
+    assert [option.id for option in QtyStep(3).options(sticks)] == [1, 2, 3]
+    assert [option.title for option in QtyStep(3).options(sticks)] == ["1", "2", "3"]
+
+    short = [_item(free=2)]
+    assert [option.id for option in QtyStep(3).options(short)] == [1, 2]
+
+    assert [option.id for option in QtyStep(None).options(short)] == [1, 2]
+    assert QtyStep(3).question(Selection(section="sticks"), short) == "JetSpeed. Сколько клюшек?"
+
+
+def test_empty_items_say_nothing_in_stock():
+    """Нет позиций — не «какая фирма», а «Пока нет»."""
+    selection = Selection(section="sticks")
+    assert BrandStep().question(selection, []) == "Клюшки.\n\nПока нет."
+    assert not BrandStep().is_done(selection)
