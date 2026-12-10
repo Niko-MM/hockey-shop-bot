@@ -1,11 +1,9 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import quote
 
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -759,13 +757,6 @@ async def remember_direct_topic(message: Message) -> None:
         await session.commit()
 
 
-async def _is_channel_admin(bot: Bot, user_id: int) -> bool:
-    if not settings.admin_chat:
-        return False
-    member = await bot.get_chat_member(settings.admin_chat, user_id)
-    return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
-
-
 async def _hold_sticks(
     session: AsyncSession,
     rows: list[Stick],
@@ -836,94 +827,6 @@ async def reserve(callback: CallbackQuery, state: FSMContext) -> None:
     else:
         await message.edit_text(shown, reply_markup=seller)
     await state.update_data(can_reserve=False)
-
-
-async def _close_reservation(
-    session: AsyncSession,
-    reservation: ShopReservation,
-    *,
-    sold: bool,
-) -> list[ShopReservation]:
-    if reservation.admin_message_id is None:
-        group = [reservation]
-    else:
-        group = list(
-            (
-                await session.execute(
-                    select(ShopReservation).where(
-                        ShopReservation.admin_message_id == reservation.admin_message_id,
-                        ShopReservation.status == ReservationStatus.WAITING,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if reservation not in group:
-            group.append(reservation)
-    now = datetime.now(timezone.utc)
-    for item in group:
-        if item.status != ReservationStatus.WAITING:
-            continue
-        if sold:
-            batch = await session.get(ShopBatch, item.batch_id)
-            if batch is not None:
-                batch.remaining_quantity = max(0, batch.remaining_quantity - item.quantity)
-            item.status = ReservationStatus.SOLD
-        else:
-            item.status = ReservationStatus.CANCELLED
-        item.closed_at = now
-    return group
-
-
-@router.callback_query(ShopCB.filter(F.action == "sale"))
-@router.callback_query(ShopCB.filter(F.action == "cancel"))
-async def close_reservation(
-    callback: CallbackQuery,
-    callback_data: ShopCB,
-) -> None:
-    user = callback.from_user
-    if user is None or not await _is_channel_admin(callback.bot, user.id):
-        await callback.answer("Только админ канала", show_alert=True)
-        return
-    sold = callback_data.action == "sale"
-    async with shop_session_maker() as session:
-        reservation = await session.get(ShopReservation, callback_data.item_id)
-        if reservation is None or reservation.status != ReservationStatus.WAITING:
-            await callback.answer("Бронь уже закрыта", show_alert=True)
-            return
-        await _close_reservation(session, reservation, sold=sold)
-        notices = list(
-            (
-                await session.execute(
-                    select(ReservationNotice).where(
-                        ReservationNotice.reservation_id == reservation.id
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        await session.commit()
-    mark = "Продано" if sold else "Отмена"
-    for notice in notices:
-        try:
-            if notice.with_buttons:
-                await callback.bot.edit_message_text(
-                    f"Бронь закрыта.\n\n{mark}",
-                    chat_id=notice.chat_id,
-                    message_id=notice.message_id,
-                    reply_markup=None,
-                )
-            else:
-                await callback.bot.edit_message_text(
-                    f"Чек\n\n{mark}",
-                    chat_id=notice.chat_id,
-                    message_id=notice.message_id,
-                )
-        except TelegramBadRequest:
-            continue
-    await callback.answer("Продано" if sold else "Отменил")
 
 
 @router.callback_query(ShopCB.filter(F.action == "back"))
