@@ -1,0 +1,162 @@
+"""Свободный остаток раздела: партии, которые ещё можно забронировать."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Select
+
+from db.shop_models import (
+    AttributeValue,
+    Brand,
+    Category,
+    CategoryAttribute,
+    ProductModel,
+    ReservationStatus,
+    ShopBatch,
+    ShopReservation,
+    Variant,
+    VariantValue,
+)
+
+
+@dataclass(frozen=True)
+class StockItem:
+    """Одна партия на витрине.
+
+    values — поле категории → (id значения, имя поля, значение).
+    free — штуки, которые ещё не держат брони waiting. price — цена продажи в рублях.
+    """
+
+    batch_id: int
+    category_id: int
+    category_name: str
+    brand_id: int
+    brand_name: str
+    model_id: int
+    model_name: str
+    photo_file_id: str | None
+    values: dict[int, tuple[int, str, str]]
+    free: int
+    price: int
+
+
+class StockLoader:
+    """Грузит свободные позиции одного раздела. Сессию не коммитит."""
+
+    async def load(self, session: AsyncSession, section: str) -> list[StockItem]:
+        """Партии раздела, которые покупатель ещё может взять.
+
+        Один запрос: остаток партии минус сумма броней waiting (подзапрос с GROUP BY).
+        Проданные уже списаны с remaining, отменённые штуки не держат.
+        Скрытая категория и free <= 0 не попадают. Нет значений полей — пустой values.
+        """
+        rows = (await session.execute(_stock_statement(section))).mappings().all()
+        return _collect(rows)
+
+
+def _stock_statement(section: str) -> Select:
+    """Партии раздела со значениями полей и числом штук в бронях waiting."""
+    held = (
+        select(
+            ShopReservation.batch_id.label("batch_id"),
+            func.sum(ShopReservation.quantity).label("held_qty"),
+        )
+        .where(ShopReservation.status == ReservationStatus.WAITING)
+        .group_by(ShopReservation.batch_id)
+        .subquery()
+    )
+    return (
+        select(
+            ShopBatch.id.label("batch_id"),
+            ShopBatch.remaining_quantity.label("remaining"),
+            ShopBatch.sell_price.label("price"),
+            func.coalesce(held.c.held_qty, 0).label("held"),
+            Category.id.label("category_id"),
+            Category.name.label("category_name"),
+            Brand.id.label("brand_id"),
+            Brand.name.label("brand_name"),
+            ProductModel.id.label("model_id"),
+            ProductModel.name.label("model_name"),
+            ProductModel.photo_file_id.label("photo_file_id"),
+            CategoryAttribute.id.label("attr_id"),
+            CategoryAttribute.name.label("attr_name"),
+            AttributeValue.id.label("value_id"),
+            AttributeValue.value.label("attr_value"),
+        )
+        .select_from(ShopBatch)
+        .join(Variant, Variant.id == ShopBatch.variant_id)
+        .join(ProductModel, ProductModel.id == Variant.model_id)
+        .join(Brand, Brand.id == ProductModel.brand_id)
+        .join(Category, Category.id == ProductModel.category_id)
+        .outerjoin(held, held.c.batch_id == ShopBatch.id)
+        .outerjoin(VariantValue, VariantValue.variant_id == Variant.id)
+        .outerjoin(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
+        .outerjoin(AttributeValue, AttributeValue.id == VariantValue.value_id)
+        .where(
+            Category.section == section,
+            Category.is_hidden.is_(False),
+        )
+        .order_by(ShopBatch.id, CategoryAttribute.position, CategoryAttribute.id)
+    )
+
+
+def _collect(rows) -> list[StockItem]:
+    """Склеивает строки полей в одну позицию и выкидывает то, что уже не свободно."""
+    drafts: dict[int, dict] = {}
+    order: list[int] = []
+    skipped: set[int] = set()
+    for row in rows:
+        batch_id = int(row["batch_id"])
+        if batch_id in skipped:
+            continue
+        draft = drafts.get(batch_id)
+        if draft is None:
+            free = int(row["remaining"]) - int(row["held"])
+            if free <= 0:
+                skipped.add(batch_id)
+                continue
+            draft = {
+                "batch_id": batch_id,
+                "category_id": int(row["category_id"]),
+                "category_name": row["category_name"],
+                "brand_id": int(row["brand_id"]),
+                "brand_name": row["brand_name"],
+                "model_id": int(row["model_id"]),
+                "model_name": row["model_name"],
+                "photo_file_id": row["photo_file_id"],
+                "values": {},
+                "free": free,
+                "price": int(Decimal(row["price"])),
+            }
+            drafts[batch_id] = draft
+            order.append(batch_id)
+        if row["attr_id"] is None:
+            continue
+        draft["values"][int(row["attr_id"])] = (
+            int(row["value_id"]),
+            row["attr_name"],
+            row["attr_value"],
+        )
+    items: list[StockItem] = []
+    for batch_id in order:
+        draft = drafts[batch_id]
+        items.append(
+            StockItem(
+                batch_id=draft["batch_id"],
+                category_id=draft["category_id"],
+                category_name=draft["category_name"],
+                brand_id=draft["brand_id"],
+                brand_name=draft["brand_name"],
+                model_id=draft["model_id"],
+                model_name=draft["model_name"],
+                photo_file_id=draft["photo_file_id"],
+                values=draft["values"],
+                free=draft["free"],
+                price=draft["price"],
+            )
+        )
+    return items
