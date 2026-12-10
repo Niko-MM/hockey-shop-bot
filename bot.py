@@ -8,7 +8,6 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from config import settings
 from db.shop_engine import init_shop_db
 from handlers.common import router as common_router
-from handlers.income import router as income_router
 from handlers.menu import router as menu_router
 from handlers.owner import router as owner_router
 from handlers.shop import router as shop_router
@@ -32,7 +31,6 @@ async def main() -> None:
     dp.include_router(owner_router)
     dp.include_router(used_router)
     dp.include_router(shop_router)
-    dp.include_router(income_router)
     dp.include_router(menu_router)
 
     logger.info("Бот запущен (polling)")

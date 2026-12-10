@@ -5,12 +5,6 @@ class NavCB(CallbackData, prefix="nav"):
     to: str
 
 
-class IncomeCB(CallbackData, prefix="inc"):
-    action: str
-    step: str = ""
-    item_id: int = 0
-
-
 class ShopCB(CallbackData, prefix="shp"):
     action: str
     item_id: int = 0

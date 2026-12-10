@@ -116,6 +116,12 @@ async def begin_used(message: Message, state: FSMContext) -> None:
         await message.answer(text, reply_markup=markup)
 
 
+@router.message(_staff, F.text == BTN_INCOME)
+async def add_used(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await begin_used(message, state)
+
+
 @router.callback_query(UsedStickForm.kind, ShopCB.filter(F.action.in_({"used_player", "used_goalie"})))
 async def pick_kind(callback: CallbackQuery, callback_data: ShopCB, state: FSMContext) -> None:
     kind = KIND_PLAYER if callback_data.action == "used_player" else KIND_GOALIE
