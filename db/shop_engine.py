@@ -4,7 +4,7 @@ from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from db.shop_models import ShopBase
-from db.shop_seed import seed_shop_categories, seed_shop_preview
+from db.shop_seed import seed_shop_categories
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SHOP_DB_PATH = PROJECT_ROOT / "data" / "shop.db"
@@ -79,5 +79,4 @@ async def init_shop_db() -> None:
         await connection.run_sync(_migrate_shop_schema)
     async with shop_session_maker() as session:
         await seed_shop_categories(session)
-        await seed_shop_preview(session)
         await session.commit()
