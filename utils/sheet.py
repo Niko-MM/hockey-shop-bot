@@ -4,23 +4,10 @@ import re
 import ssl
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 import certifi
 
-REQUIRED_HEADERS = {
-    "модель": "model",
-    "flex": "flex",
-    "загиб": "curve",
-    "хват": "grip",
-    "количество": "qty",
-    "цена закупа": "price",
-}
-OPTIONAL_HEADERS = {
-    "цвет": "color",
-}
-SKIP_HEADERS = {"фирма", "бренд", "brand"}
 COLOR_QTY_RE = re.compile(r"^(\d+)\s*(.+)$")
 SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 
@@ -55,7 +42,7 @@ def parse_sheet_qty(value: str) -> int | None:
     return int(number)
 
 
-def parse_sheet_money(value: str) -> Decimal | None:
+def parse_price(value: str) -> Decimal | None:
     text = (
         value.strip()
         .replace(" ", "")
@@ -115,23 +102,16 @@ def parse_color_cell(raw: str, total: int) -> tuple[list[tuple[int, str | None]]
     return result, None
 
 
-def csv_export_url(url: str) -> str:
+def csv_export_url(url: str, gid: str) -> str:
     raw = url.strip()
     match = SHEET_ID_RE.search(raw)
     if match is None:
         raise ValueError("Это не ссылка на Google Таблицу.")
     sheet_id = match.group(1)
-    parsed = urlparse(raw)
-    query = parse_qs(parsed.query)
-    gid = query.get("gid", [None])[0]
-    if parsed.fragment:
-        fragment = parse_qs(parsed.fragment)
-        gid = fragment.get("gid", [gid])[0]
-        if gid is None and parsed.fragment.startswith("gid="):
-            gid = parsed.fragment.split("=", 1)[1]
-    if gid is None:
-        gid = "0"
-    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    sheet_gid = gid.strip()
+    if not sheet_gid:
+        raise ValueError("Не указан gid листа.")
+    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={sheet_gid}"
 
 
 def fetch_csv(url: str, *, timeout: int = 20) -> str:
@@ -152,39 +132,52 @@ def fetch_csv(url: str, *, timeout: int = 20) -> str:
     return text
 
 
-def map_headers(header_row: list[str]) -> tuple[dict[str, int], str | None]:
+def map_headers(
+    header_row: list[str],
+    required: dict[str, str],
+    optional: dict[str, str],
+) -> dict[str, int]:
+    fields = {normalize_header(title): key for title, key in optional.items()}
+    fields.update({normalize_header(title): key for title, key in required.items()})
+    fields.pop("", None)
     mapping: dict[str, int] = {}
     for index, raw in enumerate(header_row):
         name = normalize_header(raw)
-        if not name or name in SKIP_HEADERS:
+        if not name:
             continue
-        key = REQUIRED_HEADERS.get(name) or OPTIONAL_HEADERS.get(name)
+        key = fields.get(name)
         if key is None:
             continue
         if key in mapping:
-            return {}, f"столбец «{name}» повторён"
+            raise ValueError(f"столбец «{name}» повторён")
         mapping[key] = index
-    missing = [title for title, key in REQUIRED_HEADERS.items() if key not in mapping]
+    missing = [title for title, key in required.items() if key not in mapping]
     if missing:
-        return {}, "нет столбцов: " + ", ".join(missing)
-    return mapping, None
+        label = "нет обязательного столбца" if len(missing) == 1 else "нет обязательных столбцов"
+        raise ValueError(f"{label}: " + ", ".join(missing))
+    return mapping
 
 
-def iter_sheet_rows(text: str) -> tuple[dict[str, int] | None, list[tuple[int, dict[str, str]]], str | None]:
+def iter_sheet_rows(
+    text: str,
+    required: dict[str, str],
+    optional: dict[str, str],
+) -> tuple[dict[str, int] | None, list[tuple[int, dict[str, str]]], str | None]:
     reader = csv.reader(io.StringIO(text))
     try:
         header = next(reader)
     except StopIteration:
         return None, [], "таблица пустая"
-    mapping, error = map_headers(header)
-    if error or mapping is None:
-        return None, [], error or "нет шапки"
+    try:
+        mapping = map_headers(header, required, optional)
+    except ValueError as exc:
+        return None, [], str(exc)
     rows: list[tuple[int, dict[str, str]]] = []
     for offset, raw in enumerate(reader, start=2):
         if not raw or not any(cell.strip() for cell in raw):
             continue
         cells = {key: (raw[index].strip() if index < len(raw) else "") for key, index in mapping.items()}
-        if not any(cells.get(key) for key in ("model", "flex", "curve", "grip", "qty", "price", "color")):
+        if not any(cells.values()):
             continue
         rows.append((offset, cells))
     return mapping, rows, None
