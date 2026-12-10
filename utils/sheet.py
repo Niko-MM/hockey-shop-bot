@@ -114,8 +114,8 @@ def csv_export_url(url: str, gid: str) -> str:
     return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={sheet_gid}"
 
 
-def fetch_csv(url: str, *, timeout: int = 20) -> str:
-    export = csv_export_url(url)
+def fetch_csv(url: str, gid: str, *, timeout: int = 20) -> str:
+    export = csv_export_url(url, gid)
     request = Request(export, headers={"User-Agent": "hockey-gear-inventory-bot/1.0"})
     context = ssl.create_default_context(cafile=certifi.where())
     try:
