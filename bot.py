@@ -8,17 +8,11 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from config import settings
 from db import init_db
 from db.shop_engine import init_shop_db
-from handlers.cash import router as cash_router
 from handlers.common import router as common_router
 from handlers.income import router as income_router
-from handlers.journal import router as journal_router
-from handlers.management import router as management_router
 from handlers.menu import router as menu_router
-from handlers.sale import router as sale_router
 from handlers.shop import router as shop_router
-from handlers.stock import router as stock_router
 from handlers.used import router as used_router
-from handlers.writeoff import router as writeoff_router
 from middlewares.db import DbSessionMiddleware
 
 logging.basicConfig(
@@ -38,13 +32,7 @@ async def main() -> None:
     dp.include_router(common_router)
     dp.include_router(used_router)
     dp.include_router(shop_router)
-    dp.include_router(management_router)
-    dp.include_router(cash_router)
     dp.include_router(income_router)
-    dp.include_router(sale_router)
-    dp.include_router(stock_router)
-    dp.include_router(writeoff_router)
-    dp.include_router(journal_router)
     dp.include_router(menu_router)
 
     logger.info("Бот запущен (polling)")
