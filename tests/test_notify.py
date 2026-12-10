@@ -1,0 +1,103 @@
+import pytest
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from config import settings
+from repositories.admins import AdminRepository
+from services.notify import StaffNotifier
+
+pytestmark = pytest.mark.asyncio
+
+OWNER_ID = 91001
+ADMIN_ID = 91002
+
+
+class _Message:
+    def __init__(self, message_id: int) -> None:
+        self.message_id = message_id
+
+
+class _Bot:
+    """Бот без сети: запоминает вызовы и может отказать одному чату."""
+
+    def __init__(self, blocked: set[int] | None = None) -> None:
+        self.blocked = blocked or set()
+        self.calls: list[tuple[object, ...]] = []
+        self._next_id = 100
+
+    def _next_message(self) -> _Message:
+        self._next_id += 1
+        return _Message(self._next_id)
+
+    def _reject_if_blocked(self, chat_id: int, text: str) -> None:
+        if chat_id not in self.blocked:
+            return
+        raise TelegramForbiddenError(
+            method=SendMessage(chat_id=chat_id, text=text),
+            message="Forbidden: bot can't initiate conversation with a user",
+        )
+
+    async def send_message(self, chat_id: int, text: str, reply_markup=None) -> _Message:
+        self.calls.append(("message", chat_id, text, reply_markup))
+        self._reject_if_blocked(chat_id, text)
+        return self._next_message()
+
+    async def send_photo(self, chat_id: int, photo: str, caption: str | None = None, reply_markup=None) -> _Message:
+        self.calls.append(("photo", chat_id, photo, caption, reply_markup))
+        self._reject_if_blocked(chat_id, caption or "фото")
+        return self._next_message()
+
+    async def send_media_group(self, chat_id: int, media) -> list[_Message]:
+        self.calls.append(("album", chat_id, media))
+        self._reject_if_blocked(chat_id, "альбом")
+        return [self._next_message() for _ in media]
+
+
+def _buttons() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Продажа", callback_data="sale")]]
+    )
+
+
+async def test_send_skips_forbidden_recipient(shop_session, monkeypatch):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID, OWNER_ID])
+    # Владелец уже в OWNER_IDS: вторая строка в admins не должна дать вторую отправку.
+    await AdminRepository(shop_session).add(OWNER_ID, "Владелец", None, None)
+    await AdminRepository(shop_session).add(ADMIN_ID, "Админ", "admin", OWNER_ID)
+    bot = _Bot(blocked={OWNER_ID})
+    notifier = StaffNotifier(bot, shop_session)
+
+    assert await notifier.recipients() == [OWNER_ID, ADMIN_ID]
+    delivered = await notifier.send("Новая заявка")
+
+    assert [call[1] for call in bot.calls] == [OWNER_ID, ADMIN_ID]
+    assert delivered == [(ADMIN_ID, 101, "text")]
+
+
+async def test_send_photo_keeps_caption_and_buttons(shop_session, monkeypatch):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID])
+    bot = _Bot()
+    markup = _buttons()
+    caption = "я" * 1100
+
+    delivered = await StaffNotifier(bot, shop_session).send(caption, markup, ["file-1"])
+
+    assert delivered == [(OWNER_ID, 101, "photo")]
+    assert bot.calls == [("photo", OWNER_ID, "file-1", caption[:1024], markup)]
+
+
+async def test_send_album_puts_buttons_on_the_next_message(shop_session, monkeypatch):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID])
+    bot = _Bot()
+    markup = _buttons()
+
+    delivered = await StaffNotifier(bot, shop_session).send("Карточка", markup, ["a", "b"])
+
+    assert delivered == [(OWNER_ID, 103, "text")]
+    kind, chat_id, media = bot.calls[0]
+    assert (kind, chat_id) == ("album", OWNER_ID)
+    assert [item.media for item in media] == ["a", "b"]
+    assert media[0].caption == "Карточка"
+    assert media[1].caption is None
+    assert bot.calls[1] == ("message", OWNER_ID, "Продажа или отмена.", markup)
