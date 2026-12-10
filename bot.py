@@ -9,6 +9,7 @@ from config import settings
 from db.shop_engine import init_shop_db
 from handlers.common import router as common_router
 from handlers.menu import router as menu_router
+from handlers.orders import router as orders_router
 from handlers.owner import router as owner_router
 from handlers.shop import router as shop_router
 from handlers.used import router as used_router
@@ -29,6 +30,7 @@ async def main() -> None:
     dp.update.middleware(DbSessionMiddleware())
     dp.include_router(common_router)
     dp.include_router(owner_router)
+    dp.include_router(orders_router)
     dp.include_router(used_router)
     dp.include_router(shop_router)
     dp.include_router(menu_router)
