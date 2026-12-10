@@ -31,8 +31,22 @@ shop_session_maker = async_sessionmaker(
 
 
 def _migrate_shop_schema(sync_conn) -> None:
-    """Повторный запуск безопасен: колонку и заявки добавляет, только если их ещё нет."""
+    """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет."""
     ShopBase.metadata.create_all(sync_conn)
+    category_columns = {column["name"] for column in inspect(sync_conn).get_columns("categories")}
+    if "is_hidden" not in category_columns:
+        sync_conn.execute(
+            text("ALTER TABLE categories ADD COLUMN is_hidden BOOLEAN NOT NULL DEFAULT 0")
+        )
+    if "section" not in category_columns:
+        sync_conn.execute(
+            text("ALTER TABLE categories ADD COLUMN section VARCHAR(20) NOT NULL DEFAULT 'gear'")
+        )
+        sync_conn.execute(text("UPDATE categories SET section = 'gear'"))
+        sync_conn.execute(text("UPDATE categories SET section = 'sticks' WHERE name = 'Клюшки'"))
+        sync_conn.execute(
+            text("UPDATE categories SET section = 'accessories' WHERE name = 'Аксессуары'")
+        )
     columns = {column["name"] for column in inspect(sync_conn).get_columns("used_order_notices")}
     if "order_id" not in columns:
         sync_conn.execute(

@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -52,13 +53,28 @@ class Brand(ShopBase):
 
 
 class Category(ShopBase):
-    """Тип товара: клюшки, перчатки, шлемы. position задаёт порядок кнопок."""
+    """Тип товара: клюшки, перчатки, шлемы. position задаёт порядок кнопок.
+
+    section — раздел витрины: sticks, gear или accessories. is_hidden прячет категорию от покупателя.
+    """
 
     __tablename__ = "categories"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_hidden: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("0"),
+    )
+    section: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="gear",
+        server_default=text("'gear'"),
+    )
 
     attributes: Mapped[list["CategoryAttribute"]] = relationship(
         back_populates="category",
@@ -174,6 +190,23 @@ class ShopBatch(ShopBase):
     variant: Mapped[Variant] = relationship(back_populates="batches")
     city: Mapped[ShopCity] = relationship(back_populates="batches")
     reservations: Mapped[list["ShopReservation"]] = relationship(back_populates="batch")
+
+
+class ShopAdmin(ShopBase):
+    """Админ магазина. Узнаём по telegram_id; владельца из OWNER_IDS сюда не пишем."""
+
+    __tablename__ = "admins"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 
 
 class Customer(ShopBase):
