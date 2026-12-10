@@ -5,7 +5,7 @@ from aiogram.types import CallbackQuery, Message
 from config import settings
 from keyboards.callbacks import NavCB
 from keyboards.menu import BTN_SERVICE, buyer_menu
-from keyboards.service import manage_menu, service_menu
+from keyboards.service import service_menu
 
 router = Router()
 
@@ -25,16 +25,6 @@ async def cb_service(callback: CallbackQuery) -> None:
     await callback.answer()
     if callback.message:
         await callback.message.edit_text("Сервис", reply_markup=service_menu())
-
-
-@router.callback_query(NavCB.filter(F.to == "manage"))
-async def cb_manage(callback: CallbackQuery) -> None:
-    await callback.answer()
-    if callback.message:
-        await callback.message.edit_text(
-            "Номенклатура: модели, цвета, флекс, загиб, хват и продавцы.",
-            reply_markup=manage_menu(),
-        )
 
 
 @router.callback_query(F.data == "noop")
