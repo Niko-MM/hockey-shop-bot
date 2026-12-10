@@ -14,3 +14,9 @@ class IncomeCB(CallbackData, prefix="inc"):
 class ShopCB(CallbackData, prefix="shp"):
     action: str
     item_id: int = 0
+
+
+class OwnerCB(CallbackData, prefix="own"):
+    action: str
+    item_id: int = 0
+    extra: str = ""
