@@ -7,6 +7,12 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
+def _parse_int_list(value: object) -> object:
+    if isinstance(value, str):
+        return [int(part.strip()) for part in value.split(",") if part.strip()]
+    return value
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
@@ -15,18 +21,20 @@ class Settings(BaseSettings):
     )
 
     bot_token: str = Field(default="")
+    # Только для разового первичного переноса в таблицу admins (Шаг 3.1).
     admin_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
-    db_path: str = str(PROJECT_ROOT / "data" / "bot.db")
-    income_sheet_url: str = ""
+    owner_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    catalog_sheet_url: str = ""
+    sheet_gid_sticks: str = ""
+    sheet_gid_gear: str = ""
+    sheet_gid_accessories: str = ""
     admin_chat: str = ""
     seller_chat: str = ""
 
-    @field_validator("admin_ids", mode="before")
+    @field_validator("admin_ids", "owner_ids", mode="before")
     @classmethod
-    def split_admin_ids(cls, value: object) -> object:
-        if isinstance(value, str):
-            return [int(part.strip()) for part in value.split(",") if part.strip()]
-        return value
+    def split_id_list(cls, value: object) -> object:
+        return _parse_int_list(value)
 
     @field_validator("bot_token")
     @classmethod
@@ -38,6 +46,9 @@ class Settings(BaseSettings):
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.admin_ids
+
+    def is_owner(self, user_id: int) -> bool:
+        return user_id in self.owner_ids
 
 
 settings = Settings()
