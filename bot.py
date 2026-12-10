@@ -7,6 +7,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import settings
 from db.shop_engine import init_shop_db
+from handlers.catalog import router as catalog_router
 from handlers.common import router as common_router
 from handlers.menu import router as menu_router
 from handlers.orders import router as orders_router
@@ -32,6 +33,8 @@ async def main() -> None:
     dp.include_router(owner_router)
     dp.include_router(orders_router)
     dp.include_router(used_router)
+    # Раньше shop: кнопки «Клюшки», «Форма» и «Аксессуары» разбирает каталог.
+    dp.include_router(catalog_router)
     dp.include_router(shop_router)
     dp.include_router(menu_router)
 
