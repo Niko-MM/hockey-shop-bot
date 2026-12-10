@@ -1,0 +1,232 @@
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, select
+
+from db.shop_models import (
+    AttributeValue,
+    Brand,
+    Category,
+    Customer,
+    ProductModel,
+    ReservationStatus,
+    ShopBatch,
+    ShopCity,
+    ShopReservation,
+    Variant,
+)
+from repositories.catalog_writer import CatalogWriter
+from services.import_schema import ImportRow, RowError, SticksSchema
+from services.sheet_import import ImportPreview, SheetImporter
+
+pytestmark = pytest.mark.asyncio
+
+_TRACKED = (Brand, ProductModel, Variant, ShopBatch, AttributeValue)
+
+FLY = "Bauer Flylite, Хват левый, Цвет белый, Флекс 70, Загиб P92"
+JET = "CCM Jetspeed, Хват правый, Цвет чёрный, Флекс 85, Загиб P28"
+WAR = "Warrior Alpha, Хват правый, Цвет чёрный, Флекс 75, Загиб P28"
+
+SHEET = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи,Комментарий
+Bauer,Flylite,левый,70,P92,белый,2,9900,уценка
+Warrior,Alpha,правый,75,P28,чёрный,1,8000,
+"""
+
+SAME_FLY = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,Flylite,левый,70,P92,белый,4,12990
+"""
+
+
+def _stick(
+    brand: str,
+    model: str,
+    grip: str,
+    flex: str,
+    color: str,
+    curve: str,
+    quantity: int,
+    price: int,
+) -> ImportRow:
+    return ImportRow(
+        category="Клюшки",
+        brand=brand,
+        model=model,
+        attributes={"Хват": grip, "Цвет": color, "Флекс": flex, "Загиб": curve},
+        quantity=quantity,
+        price=price,
+    )
+
+
+def _importer(session, city: ShopCity) -> SheetImporter:
+    return SheetImporter(SticksSchema("1"), CatalogWriter(session, city))
+
+
+async def _stock(session) -> list[tuple]:
+    rows = (
+        await session.execute(
+            select(
+                Category.name,
+                Category.section,
+                Brand.name,
+                ProductModel.name,
+                ShopBatch.remaining_quantity,
+                ShopBatch.quantity_in,
+                ShopBatch.sell_price,
+            )
+            .join(ProductModel, ProductModel.category_id == Category.id)
+            .join(Brand, Brand.id == ProductModel.brand_id)
+            .join(Variant, Variant.model_id == ProductModel.id)
+            .join(ShopBatch, ShopBatch.variant_id == Variant.id)
+            .order_by(Category.name, Brand.name, ProductModel.name, ShopBatch.id)
+        )
+    ).all()
+    return [
+        (category, section, brand, model, remaining, quantity_in, int(Decimal(price)))
+        for category, section, brand, model, remaining, quantity_in, price in rows
+    ]
+
+
+async def _totals(session) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for model in _TRACKED:
+        found[model.__tablename__] = int(
+            await session.scalar(select(func.count()).select_from(model)) or 0
+        )
+    return found
+
+
+async def _batch(session, model_name: str) -> ShopBatch:
+    batch = await session.scalar(
+        select(ShopBatch)
+        .join(Variant, ShopBatch.variant_id == Variant.id)
+        .join(ProductModel, Variant.model_id == ProductModel.id)
+        .where(ProductModel.name == model_name)
+    )
+    assert batch is not None
+    return batch
+
+
+async def _seed(session) -> ShopCity:
+    city = ShopCity(name="Казань")
+    session.add(city)
+    await session.flush()
+    sticks = await session.scalar(select(Category).where(Category.name == "Клюшки"))
+    assert sticks is not None
+    sticks.section = "sticks"
+    writer = CatalogWriter(session, city)
+    await writer.upsert(_stick("Bauer", "Flylite", "левый", "70", "белый", "P92", 4, 12990))
+    await writer.upsert(_stick("CCM", "Jetspeed", "правый", "85", "чёрный", "P28", 3, 15000))
+    await writer.ensure_category("Шлемы", "gear", ("Размер",))
+    await writer.upsert(
+        ImportRow(
+            category="Шлемы",
+            brand="Bauer",
+            model="Hyperlite",
+            attributes={"Размер": "M"},
+            quantity=2,
+            price=14000,
+        )
+    )
+    await session.flush()
+    return city
+
+
+async def test_preview_reports_counts_and_leaves_database_untouched(shop_session):
+    city = await _seed(shop_session)
+    before_stock = await _stock(shop_session)
+    before_totals = await _totals(shop_session)
+
+    preview = await _importer(shop_session, city).preview(SHEET)
+
+    assert preview == ImportPreview(
+        created_count=1,
+        updated_count=1,
+        zeroed_count=1,
+        errors=[],
+        changes=[
+            f"{FLY}: 4 → 2 шт, 12990 → 9900 ₽",
+            f"{WAR}: 0 → 1 шт, 0 → 8000 ₽",
+            f"{JET}: 3 → 0 шт",
+        ],
+    )
+    assert await _stock(shop_session) == before_stock
+    assert await _totals(shop_session) == before_totals
+
+
+async def test_apply_updates_batches_and_zeroes_missing_variant(shop_session):
+    city = await _seed(shop_session)
+    jet = await _batch(shop_session, "Jetspeed")
+    fly = await _batch(shop_session, "Flylite")
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    shop_session.add(
+        ShopReservation(
+            batch_id=jet.id,
+            customer_id=customer.id,
+            quantity=1,
+            unit_price=Decimal(15000),
+            status=ReservationStatus.SOLD,
+        )
+    )
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(SHEET)
+
+    assert result.created_count == 1
+    assert result.updated_count == 1
+    assert result.zeroed_count == 1
+    assert result.errors == []
+
+    saved_jet = await shop_session.get(ShopBatch, jet.id)
+    assert saved_jet is not None
+    assert saved_jet.variant_id == jet.variant_id
+    assert saved_jet.remaining_quantity == 0
+    assert saved_jet.quantity_in == 3
+    assert int(Decimal(saved_jet.sell_price)) == 15000
+
+    saved_fly = await shop_session.get(ShopBatch, fly.id)
+    assert saved_fly is not None
+    assert saved_fly.remaining_quantity == 2
+    assert saved_fly.quantity_in == 4
+    assert int(Decimal(saved_fly.sell_price)) == 9900
+
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 2, 4, 9900),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Клюшки", "sticks", "Warrior", "Alpha", 1, 1, 8000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+    assert await shop_session.scalar(select(func.count()).select_from(ShopReservation)) == 1
+    assert await shop_session.get(Variant, jet.variant_id) is not None
+
+
+async def test_apply_keeps_remaining_when_waiting_reservation_blocks_zero(shop_session):
+    city = await _seed(shop_session)
+    jet = await _batch(shop_session, "Jetspeed")
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    shop_session.add(
+        ShopReservation(
+            batch_id=jet.id,
+            customer_id=customer.id,
+            quantity=2,
+            unit_price=Decimal(15000),
+            status=ReservationStatus.WAITING,
+        )
+    )
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(SAME_FLY)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 0
+    assert result.errors == [RowError(0, f"{JET}: нет на листе, в бронях 2")]
+    saved = await shop_session.get(ShopBatch, jet.id)
+    assert saved is not None
+    assert saved.remaining_quantity == 3
+    assert await shop_session.get(Variant, jet.variant_id) is not None
