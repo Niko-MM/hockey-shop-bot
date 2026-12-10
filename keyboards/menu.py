@@ -3,7 +3,9 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 SWITCH_TEXT = "\u2060"
 
 BTN_SALE = "Продажа"
-BTN_INCOME = "Поступление"
+BTN_ADD_USED = "Добавить б/у"
+BTN_INCOME = BTN_ADD_USED
+BTN_CABINET = "Кабинет"
 BTN_STOCK = "В наличии"
 BTN_SERVICE = "Сервис"
 BTN_USED_JOURNAL = "Журнал б/у"
@@ -25,12 +27,21 @@ BTN_DECK_PREV = "‹"
 BTN_DECK_NEXT = "›"
 
 
-def main_menu() -> ReplyKeyboardMarkup:
+def staff_menu() -> ReplyKeyboardMarkup:
     keyboard = [
-        [KeyboardButton(text=BTN_INCOME), KeyboardButton(text=BTN_SERVICE)],
-        [KeyboardButton(text=BTN_ORDERS)],
+        [KeyboardButton(text=BTN_ADD_USED), KeyboardButton(text=BTN_ORDERS)],
+        [KeyboardButton(text=BTN_SERVICE), KeyboardButton(text=BTN_AS_BUYER)],
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def owner_menu() -> ReplyKeyboardMarkup:
+    keyboard = [[KeyboardButton(text=BTN_CABINET)], *staff_menu().keyboard]
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def main_menu() -> ReplyKeyboardMarkup:
+    return staff_menu()
 
 
 def repaired_kind_menu() -> ReplyKeyboardMarkup:
