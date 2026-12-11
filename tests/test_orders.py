@@ -346,7 +346,7 @@ async def test_waiting_merges_shop_and_used_oldest_first(shop_session):
     assert views[0].title == "Б/у · Полевая · Левый"
     assert views[0].amount == Decimal("2500.00")
     assert views[1].customer_label == "Иван (@ivan)"
-    assert views[1].title == "Bauer · Hyperlite · 70"
+    assert views[1].title == "Клюшки · Bauer · Hyperlite · 70"
     assert views[1].amount == Decimal("20000.00")
     assert views[0].photo_file_id is None
     assert views[0].key == stick.id
@@ -555,7 +555,7 @@ async def test_shop_title_is_brand_model_and_values(shop_session):
 
     view = (await OrdersRepository(shop_session).waiting())[0]
 
-    assert view.title == "Bauer · Vapor · L · чёрный"
+    assert view.title == "Перчатки · Bauer · Vapor · L · чёрный"
     assert view.lines == ("Размер: L", "Цвет: чёрный")
 
 
@@ -583,5 +583,5 @@ async def test_shop_title_skips_standard_model_and_values(shop_session):
 
     view = (await OrdersRepository(shop_session).waiting())[0]
 
-    assert view.title == "CCM · L"
+    assert view.title == "Термо · CCM · L"
     assert view.lines == ("Размер: L", "Цвет: STANDARD")

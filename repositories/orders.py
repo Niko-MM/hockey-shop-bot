@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.shop_models import (
     AttributeValue,
     Brand,
+    Category,
     CategoryAttribute,
     Customer,
     ModelColorPhoto,
@@ -111,9 +112,9 @@ def _is_hidden_value(value: str) -> bool:
     return not text or text.casefold() in _HIDDEN_VALUES
 
 
-def _shop_title(brand: str, model: str, values: list[str]) -> str:
-    """«Фирма · Модель · значения». Модель и значения «Стандарт» не попадают в заголовок."""
-    parts = [brand]
+def _shop_title(category: str, brand: str, model: str, values: list[str]) -> str:
+    """«Категория · Фирма · Модель · значения». Модель и значения «Стандарт» не попадают в заголовок."""
+    parts = [category.strip(), brand]
     if not _is_hidden_value(model):
         parts.append(model.strip())
     parts.extend(value.strip() for value in values if not _is_hidden_value(value))
@@ -236,6 +237,7 @@ class OrdersRepository:
                 select(
                     ShopReservation,
                     Customer,
+                    Category.name,
                     Brand.name,
                     ProductModel.name,
                     ProductModel.id,
@@ -246,6 +248,7 @@ class OrdersRepository:
                 .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)
                 .join(Variant, Variant.id == ShopBatch.variant_id)
                 .join(ProductModel, ProductModel.id == Variant.model_id)
+                .join(Category, Category.id == ProductModel.category_id)
                 .join(Brand, Brand.id == ProductModel.brand_id)
                 .where(ShopReservation.status == ReservationStatus.WAITING)
             )
@@ -256,7 +259,7 @@ class OrdersRepository:
         color_photos = await self._color_photos(
             {
                 (model_id, color_values[variant_id])
-                for _, _, _, _, model_id, _, variant_id in rows
+                for _, _, _, _, _, model_id, _, variant_id in rows
                 if variant_id in color_values
             }
         )
@@ -267,7 +270,7 @@ class OrdersRepository:
         views: list[OrderView] = []
         for key, group in grouped.items():
             group.sort(key=lambda item: item[0].id)
-            reservation, customer, brand, model, model_id, model_photo, variant_id = group[0]
+            reservation, customer, category, brand, model, model_id, model_photo, variant_id = group[0]
             attrs = lines.get(variant_id, [])
             attr_lines = tuple(f"{name}: {value}" for name, value in attrs)
             value_id = color_values.get(variant_id)
@@ -279,7 +282,7 @@ class OrdersRepository:
                     key=key,
                     customer_label=_customer_label(customer),
                     customer_username=_customer_username(customer),
-                    title=_shop_title(brand, model, [value for _, value in attrs]),
+                    title=_shop_title(category, brand, model, [value for _, value in attrs]),
                     lines=attr_lines,
                     quantity=sum(item[0].quantity for item in group),
                     amount=sum(

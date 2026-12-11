@@ -1,165 +1,195 @@
-# Фаза 10. Единые номера, фиксы багов, Форма и Аксессуары
+# Фаза 12. Улучшения админки, альбомы фото, универсальное списание и обнуление категорий
 
 ## Правила выполнения шагов
 
 - Один шаг — строго 1–2 файла. Тест считается файлом.
-- Миграции — только в `db/shop_engine.py::_migrate_shop_schema`, идемпотентно (проверка через `inspect` / `WHERE … IS NULL` / `NOT EXISTS`). Перед миграцией — бэкап `data/shop.db` в `data/backup/`; прогон сначала на копии в `/tmp`, `init_shop_db` дважды.
-- После каждого шага: `python -c "import bot"` и `pytest -q`.
+- Миграции — только в `db/shop_engine.py::_migrate_shop_schema`, идемпотентно (`inspect(...).has_table` / `get_columns`, `NOT EXISTS`). Перед миграцией — бэкап `data/shop.db` в `data/backup/shop-YYYYMMDD-HHMM.db`; прогон сначала на копии в `/tmp`, `init_shop_db` дважды.
+- После каждого шага: `.venv/bin/python -c "import bot"` и `.venv/bin/pytest -q`.
 - Найденное по ходу — в «Хвосты» с номером шага. Не чинить внутри чужого шага.
-- Константа «Стандарт» — одна: `STANDARD = "Стандарт"` в `services/import_schema.py` (бывший `STANDARD_COLOR`), для пустого цвета и пустой модели.
+- Колбэки: админка — `ShopCB(action, item_id)`, кабинет — `OwnerCB(action, item_id, extra)`. Новые action — короткие, не пересекаются с существующими.
 
 ---
 
-### Блок А. Витрина и FSM
+### Блок А. Заявки и меню
 
-#### 10.1 Подтверждение один раз
-- **Файлы:** `handlers/catalog.py`.
-- **Делаем:**
-  - `confirm_order`: сразу после проверки `stage == "confirm"` и `qty > 0` — `state.update_data(stage="reserving")`, до первого `await` к базе. Повторный клик видит `reserving` → алерт «Заявка уже оформляется».
-  - Сразу после первого `session.commit()` — `state.clear()`. Всё, что дальше уходит в Telegram (`_notify_staff`, `_edit_html`, шаблон), обёрнуто: `TelegramBadRequest` / `TelegramForbiddenError` глотаются, бронь остаётся.
-  - Брони нет: свежий остаток под выбор меньше `qty` → сбросить `qty` (`selection.pick` снимает шаг `qty`) и вернуться через `_show_next`, а не карточкой «Пока нет» с «Оформить».
-  - `open_section`: `state.clear()` перед `set_data` — витрина не наследует чужой state (`UsedStickForm.*`, `SheetImport.confirm`).
-- **Проверка:** двойной тап «Подтвердить» при остатке 2 → одна бронь (`select count(*) from reservations where status='waiting'` +1); товар раскупили во время подтверждения → вопрос количества/фирмы, не цикл; в мастере «Добавить б/у» нажать «Клюшки» → state сброшен.
+#### 12.1 Категория в заголовке заявки каталога
+- **Файлы:** `repositories/orders.py`, `tests/test_orders.py`.
+- **Делаем:** в `_shop_waiting` добавить `join(Category, Category.id == ProductModel.category_id)` и `Category.name` в выборку; `_shop_title(category, brand, model, values)` → «Клюшки · Bauer · Vapor · Левый · …» (категория первой, правила «Стандарт» прежние). `_used_title` не трогать — «Б/у · Полевая · Левый».
+- **Проверка:** тесты: бронь клюшки → `title` начинается с «Клюшки · Bauer»; перчатки → «Перчатки · Bauer · …»; б/у → «Б/у · Полевая · Левый». Вручную: список «Заявки» → «#0012 · Клюшки · Bauer · … · 2 ч».
 
-#### 10.2 Мастер б/у не глотает кнопки витрины
-- **Файлы:** `handlers/used.py`.
-- **Делаем:** в фильтрах `take_description` и `take_writeoff_number` исключить `BTN_STICKS`, `BTN_GEAR`, `BTN_ACCESSORIES`, `BTN_REPAIRED` (общий `frozenset` `_MENU_TEXTS` рядом с роутером).
-- **Проверка:** «Добавить б/у» → хват → нажать «Форма» → описание не сохранено, открылась витрина.
-
-#### 10.3 Кнопки без остатков
-- **Файлы:** `services/catalog/steps.py`, `tests/test_steps.py`.
-- **Делаем:** `Step._options` → `Option(item_id, name)`; удалить `_label` и `_option_name`; `sort_key` берёт `option.title` целиком (без `partition(" · ")`), у «Флекс» — `_flex_number(option.title)`. `_group` по-прежнему складывает `free` и отбрасывает `qty <= 0`.
-- **Проверка:** тесты: на кнопках нет « · N»; партия с `free=0` кнопки не даёт; модель «A · B» сортируется по полному имени; флекс 65, 70, 75, 85.
+#### 12.2 Раскладка меню админа и владельца
+- **Файлы:** `keyboards/menu.py`, `tests/test_menu.py` (новый).
+- **Делаем:** `staff_menu()`: ряд 1 — `[BTN_SERVICE, BTN_ADD_USED]`, ряд 2 — `[BTN_ORDERS]`. `owner_menu()` без изменений (сверху `BTN_CABINET` + ряды `staff_menu`).
+- **Проверка:** тест: тексты рядов `staff_menu` = `[["Сервис", "Добавить б/у"], ["Заявки"]]`; `owner_menu` = `[["Кабинет"], ["Сервис", "Добавить б/у"], ["Заявки"]]`.
 
 ---
 
-### Блок Б. Сквозные номера `#0012`
+### Блок Б. Админы
 
-#### 10.4 Таблица номеров и миграция
+#### 12.3 Имя и ник работника при добавлении по ID
+- **Файлы:** `handlers/owner.py`.
+- **Делаем:** в `save_new_admin` (параметр `bot: Bot`): если человек пришёл числовым ID (не пересылкой) — `chat = await bot.get_chat(telegram_id)` в `try/except (TelegramBadRequest, TelegramForbiddenError)`; при успехе `name = chat.full_name.strip()[:200] or str(telegram_id)`, `username = chat.username or None`; при ошибке — прежний фолбэк на ID. Дальше `AdminRepository.add(telegram_id, name, username, actor.id)`. `_admin_label` уже показывает «Имя (@ник)».
+- **Проверка:** ID работника, который писал боту → кнопка «Иван (@ivan)»; ID, которого бот не знает → «12345 · 12345», без падения.
+
+---
+
+### Блок В. Кабинет: дубль «Фото моделей» и обнуление категории
+
+#### 12.4 Убрать «Фото моделей» из корня кабинета
+- **Файлы:** `keyboards/owner.py`.
+- **Делаем:** из `cabinet_menu()` убрать кнопку `photos`; поправить докстринги. Хендлер `photos` без `item_id` в `handlers/owner.py` оставить (старые сообщения с кнопкой не ломаются). В карточке категории кнопка «Фото моделей» остаётся.
+- **Проверка:** «Кабинет» → три кнопки: «Админы», «Импорт», «Категории»; карточка категории → «Фото моделей» работает.
+
+#### 12.5 Обнуление остатков категории: репозиторий
+- **Файлы:** `repositories/catalog_admin.py`, `tests/test_catalog_admin.py`.
+- **Делаем:** `CatalogAdmin.reset_stock(category_id) -> int`: для партий моделей категории `UPDATE batches SET remaining_quantity = MIN(remaining_quantity, COALESCE(held, 0))`, где `held` — `SUM(quantity)` броней `waiting` партии (подзапрос); возвращает число обнулённых свободных штук (сумма `free` до обновления, как в `_free_counts`). Свободный остаток для экрана подтверждения — `CategoryCard.free_count`.
+- **Проверка:** тесты: партия 5 + бронь `waiting` 2 → `remaining=2`, вернуло 3; партия без броней → 0; брони `sold`/`cancelled` не считаются; партии другой категории не тронуты; повторный вызов → 0.
+
+#### 12.6 Обнуление: клавиатуры
+- **Файлы:** `keyboards/owner.py`.
+- **Делаем:** в `category_card_keyboard` кнопка «Обнулить остатки» (`OwnerCB(action="cat_zero", item_id=id)`), только при `card.free_count > 0`. Новая `category_reset_keyboard(category_id)`: «Да, обнулить» (`cat_zero_ok`) и «Отмена» (`cat`). Докстринг модуля — новые action.
+- **Проверка:** `import bot`; категория без свободного остатка — кнопки нет.
+
+#### 12.7 Обнуление: хендлеры
+- **Файлы:** `handlers/owner.py`.
+- **Делаем:** `cat_zero` → экран «Обнулить свободный остаток «Клюшки»? Обнулится: N шт. В бронях останется: M шт.» + `category_reset_keyboard`. `cat_zero_ok` → `reset_stock`, коммит через middleware, алерт «Обнулено N шт», обновлённая карточка категории (`_card_view`).
+- **Проверка:** категория 10 свободных + 2 в брони → подтверждение «10 / 2» → карточка «Свободно: 0, В бронях: 2»; заявка закрывается «Продано» без ошибки; у покупателя категория «Пока нет».
+
+---
+
+### Блок Г. Альбомы фото: база и чтение
+
+#### 12.8 Таблица `model_photos` и перенос старых фото
 - **Файлы:** `db/shop_models.py`, `db/shop_engine.py`.
 - **Делаем:**
-  - модель `OrderNumber` (`order_numbers`): `id INTEGER PRIMARY KEY AUTOINCREMENT` (`sqlite_autoincrement=True`), `kind String(16)` (`used` / `shop`), `created_at`.
-  - `_migrate_shop_schema`: таблица создаётся `create_all`; если в `sqlite_sequence` нет строки `order_numbers` — `INSERT` с `seq = MAX(COALESCE(MAX(used_sticks.id),0), COALESCE(MAX(reservations.order_no),0))`.
-  - Переназначение: для каждой группы `waiting`-броней, чей `order_no` совпадает с `used_sticks.id`, — вставить строку `order_numbers(kind='shop')` и записать новый id во все брони группы. Закрытые заказы не трогать.
-- **Проверка:** бэкап; копия базы → `init_shop_db` дважды; `select seq from sqlite_sequence where name='order_numbers'` ≥ max из обеих таблиц; `select count(*) from reservations r join used_sticks s on s.id=r.order_no where r.status='waiting'` → 0; повторный запуск не меняет номера.
+  - `ModelPhoto` (`model_photos`): `id`, `model_id` (FK `models.id`, `ondelete="CASCADE"`), `value_id` (FK `attribute_values.id`, nullable; NULL — общее фото модели), `file_id String(512)`, `position Integer`; индекс `(model_id, value_id, position)`.
+  - `_migrate_shop_schema`: **до** `create_all` запомнить `fresh = not inspect(sync_conn).has_table("model_photos")`; после — только при `fresh` перенести `INSERT INTO model_photos (model_id, value_id, file_id, position) SELECT id, NULL, photo_file_id, 0 FROM models WHERE photo_file_id IS NOT NULL` и `SELECT model_id, value_id, file_id, 0 FROM model_color_photos`. Повторный запуск ничего не переносит (иначе очищенные фото вернулись бы). `models.photo_file_id` и `model_color_photos` не удалять.
+- **Проверка:** бэкап `data/shop.db`; на копии в `/tmp` `init_shop_db` дважды → число строк `model_photos` = фото моделей + фото цветов, второй запуск не меняет.
 
-#### 10.5 Сервис номеров
-- **Файлы:** `services/order_code.py`, `tests/test_order_code.py`.
-- **Делаем:** `order_code(n: int) -> str` = `f"#{n:04d}"`; `async allocate(session, kind) -> int` — `add(OrderNumber(kind=kind))` + `flush`, вернуть `id`. Сессию не коммитит.
-- **Проверка:** `order_code(12) == "#0012"`, `order_code(12345) == "#12345"`; два `allocate` → разные числа; удалили последнюю строку, `allocate` → номер не повторился.
+#### 12.9 Тест миграции фото
+- **Файлы:** `tests/test_shop_engine.py` (новый).
+- **Делаем:** sync-движок SQLite в `tmp_path`: старая схема (без `model_photos`) с моделью с `photo_file_id` и одним `model_color_photos` → `_migrate_shop_schema` → 2 строки (`value_id` NULL и id цвета); второй вызов → всё ещё 2; удалить строки `model_photos` → третий вызов их не возвращает.
+- **Проверка:** `.venv/bin/pytest -q tests/test_shop_engine.py`.
 
-#### 10.6 Каталог берёт номер из счётчика
-- **Файлы:** `services/catalog/reservation.py`, `tests/test_reservation.py`.
-- **Делаем:** в `reserve` после проверки `_overdrawn` — `order_no = await allocate(session, "shop")` для всех строк заказа (вместо `id` первой). При `_overdrawn` номер не выделяется.
-- **Проверка:** заказ на 2 партии → общий `order_no`; `order_no` > max `used_sticks.id`; устаревший остаток → `[]`, строк в `order_numbers` не прибавилось.
-
-#### 10.7 Тексты «Заявка #0012 принята»
-- **Файлы:** `services/checkout.py`, `tests/test_checkout.py`.
-- **Делаем:** `accepted_caption(head_lines, code: str)` → заголовок `f"Заявка {code} принята"` (без «№»); `template(order_label)` — строка «Заказ: #0012 · …». Код экранируется.
-- **Проверка:** тесты: «Заявка #0012 принята»; «№» нигде нет; длинное тело режется, инструкция целиком; `<`/`&` экранированы.
-
-#### 10.8 Каталог: код у покупателя и в push
-- **Файлы:** `handlers/catalog.py`.
-- **Делаем:** `code = order_code(order_no)`; `accepted_caption(..., code)`; `template(code)`; `_staff_text` → «Новая бронь #0014».
-- **Проверка:** бронь формы → «Заявка #00NN принята», шаблон «Заказ: #00NN», у админа «Новая бронь #00NN» — один номер.
-
-#### 10.9 Б/у: номер клюшки = номер заявки
-- **Файлы:** `handlers/used.py`.
+#### 12.10 Репозиторий фото кабинета
+- **Файлы:** `repositories/catalog_admin.py`, `tests/test_catalog_admin.py`.
 - **Делаем:**
-  - `save_used`: `UsedStick(id=await allocate(session, "used"), …)`.
-  - Подпись покупателю `accepted_caption(_client_lines(stick), order_code(stick.id))` (не `order_id`), шаблон `template(f"{order_code(stick.id)} · Клюшка")`; «Клюшка #0012» в карточках админа и колоде.
-  - Ввод номера при списании принимает «0012» и «#0012».
-- **Проверка:** новая клюшка → номер выше всех заказов каталога; бронь → в подписи и шаблоне один «#00NN»; удалили последнюю клюшку в журнале, добавили новую → номер не повторился.
+  - `photos(model_id, value_id) -> list[str]` (по `position, id`; `value_id=0` → `IS NULL`), `add_photo(model_id, value_id, file_id) -> int` (позиция `max+1`, лимит 10 — предел `send_media_group`; возвращает новое число фото, при лимите — не добавляет), `clear_photos(model_id, value_id)`.
+  - Старые колонки — зеркало первого фото: `add_photo`/`clear_photos` пишут первый `file_id` в `models.photo_file_id` / `model_color_photos` (или очищают). `set_photo`, `set_color_photo`, `clear_photo`, `clear_color_photo` — обёртки «очистить + добавить» / «очистить» (старые хендлеры работают до 12.17–12.18).
+  - `models()`, `colors()`, `category_card().models_with_photo` считают по `model_photos`; `delete_category` удаляет строки `model_photos` моделей категории.
+- **Проверка:** тесты: 3 фото → `photos` в порядке добавления; 11-е не добавилось; `clear_photos` цвета не трогает общие; `ModelView.has_photo`/`colors_with_photo` по новой таблице; удаление категории чистит `model_photos`; старые `test_set_and_clear_photo`, `test_color_photos` зелёные.
 
-#### 10.10 Заявки: ключ и короткий заголовок
+#### 12.11 Фото заявок из `model_photos`
 - **Файлы:** `repositories/orders.py`, `tests/test_orders.py`.
-- **Делаем:** у б/у `OrderView.key = stick.id`, `title` = «Б/у · Полевая · Левый»; у каталога `title` = «Фирма · Модель · значения» без имён полей, модель и значения «Стандарт» не выводятся.
-- **Проверка:** тесты: `key` б/у = id клюшки; заголовок каталога «Bauer · Vapor · L · чёрный»; термобельё без модели → «CCM · L».
-
-#### 10.11 Кнопка «Назад» у карточек заявок
-- **Файлы:** `keyboards/shop.py`.
-- **Делаем:** `reservation_admin_keyboard(reservation_id, back=False)` и `used_admin_keyboard(order_id, back=False)`: при `back=True` вторая строка «« Заявки» → `ShopCB(action="orders")`.
-- **Проверка:** `python -c "import keyboards.shop"`; push-карточки без «Назад», как раньше.
-
-#### 10.12 Экран «Заявки»: формат и закрытие из списка
-- **Файлы:** `handlers/orders.py`.
-- **Делаем:**
-  - `_button_text` = `f"{order_code(view.key)} · {view.title} · {_age(...)}"`, обрезается только `title`.
-  - `_card_text`: заголовок «#0014 · ждёт 2 ч».
-  - `open_reservation`: клавиатура с `back=True`; для этого сообщения пишется `ReservationNotice` (`body`, `kind="text"`, `with_buttons=True`) — при закрытии `NoticeUpdater` ставит отметку и снимает кнопки.
-  - Хендлер `orders` (`ShopCB`) → `_orders_screen` в том же сообщении.
-- **Проверка:** 2 заявки каталога + 1 б/у → кнопки «#0014 · Bauer · Vapor · L · 3 ч», «#0016 · Б/у · Полевая · Левый · 5 мин»; открыть каталожную → «Продажа» → карточка с «✅ Продано — Имя, время», без кнопок; «« Заявки» → список без неё.
+- **Делаем:** `_color_photos` и общее фото модели в `_shop_waiting` берутся из `ModelPhoto` (первое по `position`): фото цвета варианта, иначе общее (`value_id IS NULL`). `ProductModel.photo_file_id` и `ModelColorPhoto` в модуле больше не читаются.
+- **Проверка:** тесты: у цвета 2 фото → `photo_file_id` = первое; цвета без фото → общее фото модели; без фото → None.
 
 ---
 
-### Блок В. Защита импорта
+### Блок Д. Универсальное списание по номеру
 
-#### 10.13 Схемы: имена категорий, «Стандарт», чей лист
-- **Файлы:** `services/import_schema.py`, `tests/test_import_schema.py`.
+#### 12.12 Поиск товара по номеру
+- **Файлы:** `repositories/writeoff.py` (новый), `tests/test_writeoff.py` (новый).
 - **Делаем:**
-  - `STANDARD = "Стандарт"`; `CATEGORY_ALIASES` (ключи через `normalize_name`): «шорты» → «Трусы», «термобелье»/«термобельё» → «Термо», «краги»/«перчатки/краги» → «Перчатки»; `canonical_category(raw)` — алиас или исходное имя без лишних пробелов.
-  - `SYSTEM_CATEGORIES` чужих разделов в строке листа → `RowError` («Клюшки» в «Форме» и т. п.).
-  - `GearSchema`: `required = ("категория", "фирма", "размер", количество, цена)`, `optional = ("модель", "цвет")`; пустая модель → `STANDARD`, пустой цвет → `"Цвет": STANDARD`.
-  - `SheetSchema.owns(category_name) -> bool`: `SticksSchema` — только «Клюшки»; `GearSchema` — любая категория раздела.
-- **Проверка:** тесты: «Шорты» → «Трусы»; «ТЕРМОБЕЛЬЁ» → «Термо»; «Клюшки» в «Форме» → ошибка; «Термо, CCM, , L» → модель «Стандарт», цвет «Стандарт»; «Коньки, Bauer, X5, 9» → цвет «Стандарт».
+  - `parse_number(text) -> int | None`: «#0012», «0012», «12» → 12; пусто, буквы, 0 → None.
+  - `WriteoffTarget` (frozen): `kind: "used" | "order" | "batch"`, `key`, `title`, `lines`, `price`, `quantity`, `photo_file_id`, `order_id` (для б/у в брони — id `used_orders`).
+  - `WriteoffRepository(session).find(n) -> WriteoffTarget | None`, порядок:
+    1. `used_sticks.id == n` со статусом `available` или `reserved` (у `reserved` — `order_id` waiting-заявки); `sold`/`written_off` → None. Фото — первое `used_photos`.
+    2. `reservations.order_no == n` со статусом `waiting` → `kind="order"`, `key=n`, текст/фото как у `OrderView` (переиспользовать `OrdersRepository.waiting()` с фильтром по `key`, без копирования SQL).
+    3. `batches.id == n`, свободно (`remaining - held`) > 0 → `kind="batch"`: «Категория · Фирма · Модель», строки полей, цена, «Свободно: N», фото из `model_photos` (цвет → общее).
+  - Номера б/у и `order_no` из одной последовательности (`order_numbers`) — не пересекаются; совпадение с id партии решает приоритет (б/у → заявка → партия), вид всегда указан в карточке.
+- **Проверка:** тесты на каждый вид, на проданную/списанную б/у (None), на партию без свободного остатка (None), на приоритет заявки над партией с тем же номером.
 
-#### 10.14 Писатель: раздел не меняется, поиск без регистра
-- **Файлы:** `repositories/catalog_writer.py`, `tests/test_catalog_writer.py`.
-- **Делаем:** `find_category(name)` — сравнение через `func.lower` / `normalize_name`; `ensure_category` и `upsert` ищут через него. У существующей категории с другим `section` — `CategorySectionError`, раздел не трогается (ветку `category.section = section` удалить).
-- **Проверка:** тесты: «шлемы» находит «Шлемы», новой категории нет; «Аксессуары» с `section="gear"` → ошибка, раздел остался `accessories`.
+#### 12.13 Атомарное списание
+- **Файлы:** `repositories/writeoff.py`, `tests/test_writeoff.py`.
+- **Делаем:** `apply(kind, key, closed_by) -> WriteoffResult(done, notices, closed_at, text)`:
+  - `used` + `available` → `UPDATE used_sticks SET status='written_off' WHERE id=:n AND status='available'`;
+  - `used` + `reserved` → `OrdersRepository.close_used(order_id, sold=True, …)`;
+  - `order` → `OrdersRepository.close_reservation(<id первой брони order_no>, sold=True, …)`;
+  - `batch` → один `UPDATE batches SET remaining_quantity = remaining_quantity - 1 WHERE id=:n AND remaining_quantity - (SELECT COALESCE(SUM(quantity),0) FROM reservations WHERE batch_id=:n AND status='waiting') > 0`.
+  - Пустой UPDATE / `already_closed` → `done=False`. Сессию не коммитит.
+- **Проверка:** тесты: каждый вид меняет ровно то, что нужно; повторный `apply` → `done=False`; партия 3 с бронью 3 → `done=False`, остаток не тронут; `notices` заявки вернулись.
 
-#### 10.15 Импорт: ошибка строки не обнуляет партию
-- **Файлы:** `services/sheet_import.py`, `tests/test_sheet_import.py`.
+#### 12.14 Клавиатуры «Сервиса»
+- **Файлы:** `keyboards/service.py`.
+- **Делаем:** `service_menu()`: «Журнал б/у» (`uj`) и «Списать по номеру» (`woff`) в одном ряду (`adjust(2)`). `writeoff_confirm_keyboard(kind, key)`: «✅ Списать» (`ShopCB(action=f"wo_{kind}", item_id=key)`) и «❌ Отмена» (`wo_no`).
+- **Проверка:** `import bot`; «Сервис» → две кнопки в ряд.
+
+#### 12.15 Роутер списания
+- **Файлы:** `handlers/service.py` (новый), `bot.py`.
 - **Делаем:**
-  - `CategorySectionError` → `RowError` строки, остальные строки идут дальше.
-  - Строка с ошибкой разбора: если в ячейках есть категория, фирма и модель (пусто → `STANDARD`) — все варианты этой модели в `protected`, `_zero_missing` их пропускает и пишет в ошибки «не изменено: ошибка в строке N».
-  - `_variant_id` ищет категорию через `find_category`.
-- **Проверка:** тесты: опечатка в цене у существующей позиции → остаток прежний, ошибка с номером строки; «Аксессуары» в листе «Форма» → ошибка, клюшки не обнулены.
+  - Роутер с `IsStaff` на `message` и `callback_query` (как `handlers/orders.py`), сессия из `DbSessionMiddleware`. Подключить в `bot.py` **до** `used_router`.
+  - `woff` → `UsedWriteoff.number`, «Номер товара или заявки, например #0012.»
+  - Ввод номера (фильтры как у `take_writeoff_number`: не кнопки меню, не `/`) → `parse_number` → `find`; нет — «Не нашёл #0012. Проданное и списанное не показываю.», состояние не сбрасывать. Найдено → `state.clear()`, карточка: фото + подпись или текст (вид, `order_code(key)`, заголовок, строки, цена/сумма, для партии «Спишется 1 шт из N») + `writeoff_confirm_keyboard`.
+  - `wo_used` / `wo_order` / `wo_batch` → `find` заново (актуальный вид, напр. б/у успела уйти в бронь) → `apply` → при `done` `NoticeUpdater(bot).close(notices, closed_stamp(True, имя, closed_at))`, подпись карточки «Списано: …», кнопки убрать; иначе алерт «Уже списано или закрыто».
+  - `wo_no` → «Не списал.» и `service_menu()` (как `cancel_used_writeoff`).
+- **Проверка:** «Сервис» → «Списать по номеру» → номер б/у → карточка с фото → «✅ Списать» → в колоде нет; номер заявки каталога → заявка исчезла из «Заявки», карточки у админов с отметкой; id партии → свободный остаток −1; «❌ Отмена» → ничего не изменилось; двойной тап «✅» → второй — алерт.
 
-#### 10.16 Импорт: свои категории и конфликт цвета
-- **Файлы:** `services/sheet_import.py`, `tests/test_sheet_import.py`.
-- **Делаем:**
-  - `_zero_missing` обнуляет только партии категорий, для которых `schema.owns(name)` (лист «Клюшки» не трогает «Вратарские клюшки»).
-  - После разбора всех строк: в одной модели (категория, фирма, модель) есть и «Стандарт», и настоящий цвет → `RowError` у строк со «Стандарт»: «у модели есть цвета, укажите цвет».
-- **Проверка:** тесты: импорт «Клюшек» не обнуляет вратарскую партию; «X5 чёрный» + «X5 без цвета» → ошибка у второй строки; «X5 чёрный» + «X5 белый» → ок.
-
-#### 10.17 Сид: 8 категорий «Формы»
-- **Файлы:** `db/shop_seed.py`, `tests/test_seed.py`.
-- **Делаем:** у всех категорий `gear` в `CATEGORIES` поля `("Размер", "Цвет")` — порядок размер → цвет; имена остаются базовыми (Шлемы, Перчатки, Трусы, Коньки, Термо, Щитки, Нагрудники, Налокотники), варианты названий — через `CATEGORY_ALIASES` (10.13).
-- **Проверка:** тест: чистая база → ровно 8 категорий `gear` с этими именами, у каждой «Размер» (0) и «Цвет» (1); каждый алиас из `CATEGORY_ALIASES` указывает на одну из них; повторный сид не дублирует поля.
-
-#### 10.18 «Стандарт» не видно покупателю
-- **Файлы:** `services/catalog/steps.py`, `services/catalog/card.py`.
-- **Делаем:**
-  - `_picked_title`, `ModelStep.question`, `QtyStep.question` пропускают модель и значения `STANDARD`.
-  - `BrandStep` / `ModelStep.question` берут имя категории, если она выбрана, в любом разделе кроме `sticks` («Ленты. Какая фирма?»).
-  - Карточка: «Фирма · Модель» без « · Стандарт», строки «Цвет: Стандарт» нет.
-- **Проверка:** термобельё → «Форма → Термо → CCM → Размер?» без шага модели и цвета; карточка «CCM», «Размер: L»; коньки → фирма → модель → размер; перчатки → … → размер → цвет.
-
-#### 10.19 Автопропуск в пайплайне — тестами
-- **Файлы:** `tests/test_pipeline.py`.
-- **Делаем:** кейсы: модель «Стандарт» единственная у фирмы → `model` в `selection.auto`; цвет «Стандарт» единственный → `attr:<Цвет>` в `auto`, «Назад» с карточки ведёт к размеру. Код `Pipeline` не меняется.
-- **Проверка:** `pytest -q tests/test_pipeline.py`.
+#### 12.16 Убрать старое списание б/у
+- **Файлы:** `handlers/used.py`.
+- **Делаем:** удалить `ask_used_writeoff`, `take_writeoff_number`, `confirm_used_writeoff`, `cancel_used_writeoff`, `_writeoff_keyboard` (колбэки `woff`, `woff_yes`, `woff_no`) и ставшие лишними импорты. `UsedWriteoff` из `states/used.py` использует `handlers/service.py`.
+- **Проверка:** `import bot`, `pytest -q`; сценарий 12.15 повторно.
 
 ---
 
-### Блок Г. Аксессуары
+### Блок Е. Альбомы фото в кабинете
 
-#### 10.20 Лист «Аксессуары» с категориями и цветом
-- **Файлы:** `services/import_schema.py`, `tests/test_import_schema.py`.
-- **Делаем:** `AccessoriesSchema`: `required = ("категория", "фирма", "наименование", количество, цена)`, `optional = ("цвет",)`; `ImportRow(category=canonical_category(...), model=наименование, attributes={"Цвет": цвет or STANDARD})`; `owns` — любая категория раздела `accessories`. `ensure_category` создаёт новые категории с `section="accessories"` (раздел передаёт `SheetImporter`, как у «Формы»).
-- **Проверка:** тесты: «Ленты, Howies, Белая лента, , 10, 300» → категория «Ленты», цвет «Стандарт»; без столбца «категория» → ошибка шапки. Вручную: превью листа → новая категория «Ленты» в разделе «Аксессуары».
-- **Внимание:** первый импорт после шага переносит остаток в варианты с «Цвет: Стандарт», старые партии без полей обнуляются (брони `waiting` их держат). Прогнать превью на копии базы, в листе добавить столбец «Категория».
+#### 12.17 Клавиатуры и состояние альбома
+- **Файлы:** `keyboards/owner.py`, `states/owner.py`.
+- **Делаем:**
+  - `photo_actions_keyboard(model_id, category_id, value_id)`: «Добавить фото» (`photo_new`), «Очистить все фото» (`photo_clear`), «« Модели», «« Кабинет».
+  - `photo_collect_keyboard(model_id, value_id)`: «Готово» (`photo_done`), «Очистить все фото» (`photo_clear`).
+  - `AttachPhoto.photo` — докстринг: в данных `model_id`, `value_id`, `group_id` (последний `media_group_id`, на который уже ответили).
+- **Проверка:** `import bot`.
 
-#### 10.21 Шаги аксессуаров
-- **Файлы:** `services/catalog/sections.py`, `tests/test_sections.py`.
-- **Делаем:** `accessories_spec(attributes)`: `CategoryStep → BrandStep → ModelStep → AttributeStep по position → QtyStep(5)`, `max_qty=5`; `section_spec` передаёт `attributes` и для `accessories` (handlers уже отдают `_fields(scoped)`).
-- **Проверка:** тесты: порядок шагов; поле «Цвет» в шагах; вручную — одна категория и цвет «Стандарт» → покупатель видит фирму → наименование → количество 1–5 (при остатке 2 — 1–2).
+#### 12.18 Приём нескольких фото, «Готово», «Очистить все фото»
+- **Файлы:** `handlers/owner.py`.
+- **Делаем:**
+  - `_open_photo_slot`: фото из `CatalogAdmin.photos(model_id, value_id)`; 0 → «Пришли снимки (до 10), можно альбомом» + `photo_collect_keyboard`; 1 → `answer_photo` с подписью и `photo_actions_keyboard`; 2+ → `send_media_group`, ниже текст «Bauer Vapor · Чёрный · 3 фото» с `photo_actions_keyboard`. `_color_file_id` и чтение `model.photo_file_id` убрать.
+  - `photo_new` → состояние `AttachPhoto.photo` + текст с `photo_collect_keyboard`.
+  - `save_model_photo`: `add_photo` с самым большим `message.photo[-1]`; ответ «Добавлено, всего N. Ещё или «Готово».» + `photo_collect_keyboard` — один раз на `media_group_id` (остальные фото альбома молча); при лимите 10 — «Больше 10 нельзя».
+  - `photo_done` → `state.clear()` + `_open_photo_slot`. `photo_clear` → `clear_photos`, алерт «Фото убраны», экран «Пришли снимки…».
+- **Проверка:** альбом из 3 фото → один ответ «всего 3» → «Готово» → альбом + подпись с кнопками; ещё 1 фото поштучно → 4; «Очистить все фото» → 0; общие фото и фото цвета не мешают друг другу; список моделей показывает ✓ / «2/3».
 
-#### 10.22 Приёмка фазы 10 (без правок кода)
-- покупатель: двойной тап «Подтвердить»; кнопки без остатков; термобельё без модели, коньки без цвета; аксессуары с категорией, количество до 5; «Заявка #00NN принята» и тот же номер в шаблоне (каталог и б/у);
-- владелец: импорт с «Шорты», «шлемы», опечаткой в цене, «Клюшки» в «Форме», цветной + бесцветный X5;
-- админ: список «#0012 · Товар · время», закрытие из списка с отметкой и «« Заявки», push у второго админа.
+---
+
+### Блок Ж. Альбомы у покупателя
+
+#### 12.19 Все фото позиции в остатке
+- **Файлы:** `services/catalog/stock.py`, `tests/test_catalog_stock.py`.
+- **Делаем:** `StockItem.photo_file_ids: tuple[str, ...] = ()` (фото цвета партии из `model_photos`, иначе общие фото модели, по `position`); `photo_file_id` остаётся первым из них (старые тесты и вызовы не меняются). `_color_photos` → `_model_photos(session, section) -> dict[(model_id, value_id | None), list[str]]`, `ProductModel.photo_file_id` из выборки убрать.
+- **Проверка:** тесты: у цвета 2 фото → `photo_file_ids` из двух, `photo_file_id` — первое; цвет без фото → общие фото модели; без фото → `()` и None.
+
+#### 12.20 `photos_for` в витрине
+- **Файлы:** `services/catalog/photo.py`, `tests/test_photo.py`.
+- **Делаем:** `photos_for(items, selection) -> tuple[str, ...]` — те же правила, что у `photo_for` (нет модели или несколько цветов без выбора → `()`), но все фото первой подходящей позиции. `photo_for` = первое из `photos_for` или None.
+- **Проверка:** старые тесты зелёные; новый: позиция с 3 фото → кортеж из 3.
+
+#### 12.21 Карточка и презентер альбома
+- **Файлы:** `services/catalog/card.py`, `tests/test_card.py`.
+- **Делаем:**
+  - `ProductCard.photo_file_ids` (из выбранных позиций), `photo_file_id` — первое.
+  - `CardPresenter.show(callback, text, markup, photo=None, *, photos=(), album=()) -> tuple[int, ...]`: `album` — id сообщений прошлого альбома, всегда удаляются (`bot.delete_messages`, ошибки глотаются). 0–1 фото — прежняя логика. 2+ — удалить текущее сообщение, `send_media_group`, затем `answer(text, reply_markup=markup)`; вернуть id нового альбома (иначе `()`). Тот же альбом, что уже стоит (те же `photos` и прошлый альбом жив) — только `edit_text` текстового сообщения, без пересылки.
+- **Проверка:** тесты на фейковом боте: 1 фото — как раньше; 2 фото → один `send_media_group` + текст с кнопками, вернулись id альбома; переход с альбома на вопрос без фото → альбом удалён, текст на месте; тот же альбом → только правка текста.
+
+#### 12.22 Альбом в хендлерах витрины
+- **Файлы:** `handlers/catalog.py`.
+- **Делаем:**
+  - `_show` / `_show_card` / `_show_next` передают `photos_for(...)` и id прошлого альбома из FSM (ключ `album`), новые id пишут обратно. `state.set_data(selection.to_state())` сохраняет `album` (merge), чтобы «Назад» и следующий шаг удаляли старый альбом.
+  - Первый экран (`Message`): 2+ фото → `send_media_group` + текст с кнопками.
+  - `open_section`, `checkout`/`confirm_order` и выход из витрины удаляют альбом из `album`.
+  - `_notify_staff` шлёт `card.photo_file_ids` (`StaffNotifier` уже умеет альбом).
+- **Проверка:** модель с 3 фото → альбом + карточка с кнопками под ним; «Назад» → альбом удалён, вопрос на месте; смена цвета на цвет с 1 фото → одно сообщение с фото; модель с 1 фото — как раньше; оформление → у админов альбом и текст заявки; в чате нет «висящих» альбомов.
+
+---
+
+### Блок З. Приёмка
+
+#### 12.23 Приёмка фазы 12 (без правок кода)
+- админ: меню «Сервис | Добавить б/у» / «Заявки»; список «#0012 · Клюшки · Bauer · … · 2 ч», б/у «Б/у · Полевая · Левый»; «Списать по номеру» для б/у, заявки каталога и партии, «Отмена», двойной тап;
+- владелец: в кабинете нет «Фото моделей»; обнуление категории с бронями и без; альбом для модели и цвета, «Готово», «Очистить все фото»; админ по ID показан с именем и @ником;
+- покупатель: позиция с 1 фото и с альбомом, «Назад» и смена цвета без мусора в чате;
+- база: `model_photos` перенесена один раз, старые колонки на месте, бэкап в `data/backup/`.
 
 Найденное — в «Хвосты».
 
@@ -167,17 +197,17 @@
 
 ## Зависимости шагов
 
-- 10.1–10.3 независимы.
-- 10.4 → 10.5 → 10.6, 10.9. 10.5 → 10.7 → 10.8, 10.9.
-- 10.13 → 10.10, 10.14, 10.17, 10.18, 10.20. 10.14 → 10.15 → 10.16.
-- 10.11 → 10.12. 10.10 → 10.12.
-- 10.18 → 10.19. 10.20 → 10.21 (и 10.16 до 10.20 — `owns` для аксессуаров).
-- 10.22 — последним.
+- 12.1, 12.2, 12.3, 12.4 независимы.
+- 12.5 → 12.6 → 12.7.
+- 12.8 → 12.9, 12.10, 12.11. 12.10 → 12.17 → 12.18.
+- 12.8 → 12.12 → 12.13 → 12.14 → 12.15 → 12.16.
+- 12.8 → 12.19 → 12.20 → 12.21 → 12.22.
+- 12.23 — последним.
 
 ## Хвосты
 
-- FSM в `MemoryStorage`: после перезапуска теряются выбор в витрине, колода б/у, превью импорта.
-- Брони `waiting` не истекают; решить автоотмену или напоминание.
-- Импорт — снимок: непроведённая в таблице продажа вернётся в каталог при следующем импорте.
-- Переименование модели в таблице создаёт новую модель, фото остаются у старой.
-- `StockLoader` не фильтрует по городу — важно, если городов станет больше одного.
+- Номер партии (`batches.id`) может совпасть с номером заявки: списание отдаёт приоритет заявке. Если путает — отдельный префикс для партий.
+- Обнуление категории — до следующего импорта: импорт снова запишет остаток из таблицы.
+- Админы, добавленные по ID до 12.3, остаются «12345 · 12345» — обновить вручную (удалить и добавить снова) или сделать обновление имени при открытии списка.
+- `models.photo_file_id` и `model_color_photos` — зеркало первого фото; удалить после фазы, когда откат не понадобится.
+- FSM в `MemoryStorage`: id альбома витрины теряются при перезапуске — старый альбом останется в чате.
