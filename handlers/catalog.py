@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
 from keyboards.callbacks import CatalogCB
-from keyboards.catalog import card_keyboard, seller_keyboard, step_keyboard
+from keyboards.catalog import confirm_keyboard, order_keyboard, seller_keyboard, step_keyboard
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
@@ -25,6 +25,7 @@ from services.catalog.sections import SectionSpec, section_spec
 from services.catalog.selection import Selection
 from services.catalog.steps import AttributeStep, Step
 from services.catalog.stock import StockItem, StockLoader
+from services.checkout import CheckoutText
 from services.notify import StaffNotifier
 
 router = Router()
@@ -34,13 +35,12 @@ _SECTION_BY_BUTTON = {
     BTN_GEAR: "gear",
     BTN_ACCESSORIES: "accessories",
 }
-# Эти шаги не пишут Selection: назад и бронь.
-_SERVICE_STEPS = frozenset({"back", "reserve"})
+# Эти шаги не пишут Selection: назад и оформление.
+_SERVICE_STEPS = frozenset({"back", "checkout", "confirm"})
 _PRESENTER = CardPresenter()
 _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
 _CANNOT_RESERVE = "Столько сейчас забронировать нельзя"
-_ACCEPTED_TAIL = "Напишите продавцу, чтобы согласовать оплату."
 
 
 @dataclass(frozen=True)
@@ -148,6 +148,35 @@ async def _show(
     await target.answer(text, reply_markup=markup)
 
 
+class _ShownCallback:
+    """Колбэк уже отвечен. CardPresenter не вызывает answer второй раз."""
+
+    def __init__(self, message: Message | None) -> None:
+        self.message = message
+
+    async def answer(self, *_args, **_kwargs) -> None:
+        return None
+
+
+async def _edit_html(
+    callback: CallbackQuery,
+    text: str,
+    markup: InlineKeyboardMarkup | None,
+) -> None:
+    """Правит текущее сообщение, фото не снимает."""
+    message = callback.message
+    if message is None:
+        return
+    try:
+        if message.photo:
+            await message.edit_caption(caption=text, reply_markup=markup, parse_mode="HTML")
+        else:
+            await message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 async def _show_card(
     target: Message | CallbackQuery,
     items: list[StockItem],
@@ -155,8 +184,7 @@ async def _show_card(
     photo: str | None,
 ) -> None:
     card = ProductCard.from_items(items, selection)
-    can_reserve = selection.qty > 0 and any(selection.matches(item) for item in items)
-    await _show(target, card.text, card_keyboard(can_reserve), photo)
+    await _show(target, card.text, order_keyboard(), photo)
 
 
 async def _show_next(
@@ -198,9 +226,10 @@ async def _notify_staff(
     """Карточка владельцу и админам. Общий admin_message_id закрывает всю пачку партий."""
     if not created:
         return
+    text = _staff_text(card, customer)
     photos = [card.photo_file_id] if card.photo_file_id else None
     delivered = await StaffNotifier(bot, session).send(
-        _staff_text(card, customer),
+        text,
         reservation_admin_keyboard(created[0].id),
         photos,
     )
@@ -210,6 +239,7 @@ async def _notify_staff(
     for item in created:
         item.admin_chat_id = chat_id
         item.admin_message_id = message_id
+    body = text[:1024]
     session.add_all(
         [
             ReservationNotice(
@@ -217,9 +247,11 @@ async def _notify_staff(
                 chat_id=sent_chat,
                 message_id=sent_message,
                 with_buttons=True,
+                body=body,
+                kind=sent_kind,
             )
             for item in created
-            for sent_chat, sent_message, _kind in delivered
+            for sent_chat, sent_message, sent_kind in delivered
         ]
     )
 
@@ -236,24 +268,54 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
 
 @router.callback_query(CatalogCB.filter(F.step == "back"))
 async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    selection = _from_state(await state.get_data())
+    data = await state.get_data()
+    selection = _from_state(data)
     if selection is None:
         await callback.answer(_RESTART, show_alert=True)
         return
     items = await StockLoader().load(session, selection.section)
+    if data.get("stage") == "confirm":
+        await state.set_data(selection.to_state())
+        await _show_card(callback, items, selection, photo_for(items, selection))
+        return
     Pipeline(_spec(selection, items)).back(selection)
     await _show_next(callback, state, selection, items)
 
 
-@router.callback_query(CatalogCB.filter(F.step == "reserve"))
-async def reserve(
+@router.callback_query(CatalogCB.filter(F.step == "checkout"))
+async def checkout(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    selection = _from_state(await state.get_data())
+    if selection is None:
+        await callback.answer(_RESTART, show_alert=True)
+        return
+    if selection.qty <= 0:
+        await callback.answer(_CANNOT_RESERVE, show_alert=True)
+        return
+    items = await StockLoader().load(session, selection.section)
+    card = ProductCard.from_items(items, selection)
+    data = selection.to_state()
+    data["stage"] = "confirm"
+    await state.set_data(data)
+    await callback.answer()
+    await _edit_html(callback, CheckoutText.confirm(card.text), confirm_keyboard())
+
+
+@router.callback_query(CatalogCB.filter(F.step == "confirm"))
+async def confirm_order(
     callback: CallbackQuery,
     state: FSMContext,
     session: AsyncSession,
 ) -> None:
     data = await state.get_data()
     selection = _from_state(data)
-    if selection is None or selection.qty <= 0:
+    if selection is None or data.get("stage") != "confirm":
+        await callback.answer(_RESTART, show_alert=True)
+        return
+    if selection.qty <= 0:
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
         return
     items = await StockLoader().load(session, selection.section)
@@ -262,11 +324,40 @@ async def reserve(
     customer = await service.customer_for(callback.from_user)
     created = [] if customer is None else await service.reserve(selection, customer)
     if customer is None or not created:
+        await session.commit()
+        await state.set_data(selection.to_state())
+        fresh = await StockLoader().load(session, selection.section)
+        fresh_card = ProductCard.from_items(fresh, selection)
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
+        try:
+            await _PRESENTER.show(
+                _ShownCallback(callback.message),
+                fresh_card.text,
+                order_keyboard(),
+                photo_for(fresh, selection),
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
         return
+    order_no = int(created[0].order_no or created[0].id)
+    await session.commit()
+    await session.refresh(customer)
+    for row in created:
+        await session.refresh(row)
     await _notify_staff(callback.bot, session, created, card, customer)
-    accepted = f"Заказ принят\n\n{card.seller_text}\n\n{_ACCEPTED_TAIL}"
-    await _show(callback, accepted, seller_keyboard(card.seller_text), card.photo_file_id)
+    await session.commit()
+    await callback.answer()
+    await _edit_html(
+        callback,
+        CheckoutText.accepted_caption(card.text.splitlines(), order_no),
+        seller_keyboard(card.seller_text),
+    )
+    if callback.message is not None:
+        await callback.message.answer(
+            CheckoutText.template(f"Заявка №{order_no}"),
+            parse_mode="HTML",
+        )
     await state.clear()
 
 

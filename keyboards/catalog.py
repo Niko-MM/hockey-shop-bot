@@ -27,19 +27,6 @@ def step_keyboard(options, step_key: str, back: bool = True) -> InlineKeyboardMa
     return builder.as_markup()
 
 
-def card_keyboard(can_reserve: bool = True) -> InlineKeyboardMarkup:
-    """Карточка. «Забронировать» — шаг reserve, «Назад» — шаг back."""
-    builder = InlineKeyboardBuilder()
-    if can_reserve:
-        builder.button(
-            text="Забронировать",
-            callback_data=CatalogCB(step="reserve").pack(),
-        )
-    builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
-    builder.adjust(1)
-    return builder.as_markup()
-
-
 def order_keyboard() -> InlineKeyboardMarkup:
     """«Оформить заявку» — шаг checkout, «Назад» — шаг back."""
     builder = InlineKeyboardBuilder()
