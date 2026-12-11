@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
 from keyboards.callbacks import CatalogCB
-from keyboards.catalog import confirm_keyboard, order_keyboard, seller_keyboard, step_keyboard
+from keyboards.catalog import confirm_keyboard, order_keyboard, step_keyboard
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
@@ -403,7 +403,7 @@ async def confirm_order(
         _edit_html(
             callback,
             CheckoutText.accepted_caption(card.text.splitlines(), code),
-            seller_keyboard(card.seller_text),
+            None,
         )
     )
     if callback.message is not None:
