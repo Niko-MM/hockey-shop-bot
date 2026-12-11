@@ -1,4 +1,4 @@
-"""Остаток витрины: брони waiting, скрытые категории, партия без полей."""
+"""Остаток витрины: брони waiting, скрытые категории, партия без полей, фото цвета."""
 
 from decimal import Decimal
 
@@ -11,6 +11,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
+    ModelColorPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -164,7 +165,7 @@ async def test_waiting_reservations_reduce_free(shop_session):
     finally:
         event.remove(shop_session.sync_session, "do_orm_execute", _capture)
 
-    assert len(queries) == 1
+    assert len(queries) == 2
     by_batch = {item.batch_id: item for item in items}
     assert set(by_batch) == {stocked.id, bare.id}
     assert other.id not in by_batch
@@ -222,3 +223,59 @@ async def test_hidden_category_is_skipped(shop_session):
     ids = {item.batch_id for item in items}
     assert visible.id in ids
     assert secret.id not in ids
+
+
+async def test_photo_prefers_color_then_model(shop_session):
+    """Чёрный с фото цвета отдаёт его file_id. Белый без своего фото — фото модели. Без обоих — None."""
+    sticks = await _category(shop_session, "Клюшки")
+    sticks.section = "sticks"
+    city = ShopCity(name="Казань")
+    brand = Brand(name="Bauer")
+    shop_session.add_all([city, brand])
+    await shop_session.flush()
+    black, black_links = await _offer(
+        shop_session,
+        sticks,
+        brand=brand,
+        city=city,
+        model_name="Vapor",
+        remaining=2,
+        photo="model-vapor",
+        fields=[("Цвет", "чёрный")],
+    )
+    white, _white_links = await _offer(
+        shop_session,
+        sticks,
+        brand=brand,
+        city=city,
+        model_name="Supreme",
+        remaining=1,
+        photo="model-supreme",
+        fields=[("Цвет", "белый")],
+    )
+    plain, _plain_links = await _offer(
+        shop_session,
+        sticks,
+        brand=brand,
+        city=city,
+        model_name="Alpha",
+        remaining=1,
+        fields=[("Цвет", "синий")],
+    )
+    black_variant = await shop_session.get(Variant, black.variant_id)
+    assert black_variant is not None
+    shop_session.add(
+        ModelColorPhoto(
+            model_id=black_variant.model_id,
+            value_id=black_links["Цвет"][1],
+            file_id="color-black",
+        )
+    )
+    await shop_session.flush()
+
+    items = await StockLoader().load(shop_session, "sticks")
+
+    by_batch = {item.batch_id: item for item in items}
+    assert by_batch[black.id].photo_file_id == "color-black"
+    assert by_batch[white.id].photo_file_id == "model-supreme"
+    assert by_batch[plain.id].photo_file_id is None

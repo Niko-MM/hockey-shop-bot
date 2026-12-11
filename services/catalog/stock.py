@@ -14,6 +14,7 @@ from db.shop_models import (
     Brand,
     Category,
     CategoryAttribute,
+    ModelColorPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -28,6 +29,7 @@ class StockItem:
     """Одна партия на витрине.
 
     values — поле категории → (id значения, имя поля, значение).
+    photo_file_id — фото цвета партии, иначе фото модели, иначе None.
     free — штуки, которые ещё не держат брони waiting. price — цена продажи в рублях.
     """
 
@@ -50,12 +52,13 @@ class StockLoader:
     async def load(self, session: AsyncSession, section: str) -> list[StockItem]:
         """Партии раздела, которые покупатель ещё может взять.
 
-        Один запрос: остаток партии минус сумма броней waiting (подзапрос с GROUP BY).
-        Проданные уже списаны с remaining, отменённые штуки не держат.
-        Скрытая категория и free <= 0 не попадают. Нет значений полей — пустой values.
+        Первый запрос: остаток партии минус сумма броней waiting (подзапрос с GROUP BY).
+        Второй: фото цветов моделей раздела. Скрытая категория и free <= 0 не попадают.
+        Нет значений полей — пустой values.
         """
         rows = (await session.execute(_stock_statement(section))).mappings().all()
-        return _collect(rows)
+        photos = await _color_photos(session, section)
+        return _collect(rows, photos)
 
 
 def _stock_statement(section: str) -> Select:
@@ -104,7 +107,36 @@ def _stock_statement(section: str) -> Select:
     )
 
 
-def _collect(rows) -> list[StockItem]:
+async def _color_photos(session: AsyncSession, section: str) -> dict[tuple[int, int], str]:
+    """Фото цветов моделей раздела: (модель, значение цвета) → file_id."""
+    rows = (
+        await session.execute(
+            select(
+                ModelColorPhoto.model_id,
+                ModelColorPhoto.value_id,
+                ModelColorPhoto.file_id,
+            )
+            .join(ProductModel, ProductModel.id == ModelColorPhoto.model_id)
+            .join(Category, Category.id == ProductModel.category_id)
+            .where(
+                Category.section == section,
+                Category.is_hidden.is_(False),
+            )
+        )
+    ).all()
+    return {(model_id, value_id): file_id for model_id, value_id, file_id in rows}
+
+
+def _batch_photo(draft: dict, photos: dict[tuple[int, int], str]) -> str | None:
+    """Фото цвета партии, если оно есть, иначе общее фото модели."""
+    model_photo = draft["photo_file_id"]
+    for value_id, name, _raw in draft["values"].values():
+        if name == "Цвет":
+            return photos.get((draft["model_id"], value_id)) or model_photo
+    return model_photo
+
+
+def _collect(rows, photos: dict[tuple[int, int], str]) -> list[StockItem]:
     """Склеивает строки полей в одну позицию и выкидывает то, что уже не свободно."""
     drafts: dict[int, dict] = {}
     order: list[int] = []
@@ -153,7 +185,7 @@ def _collect(rows) -> list[StockItem]:
                 brand_name=draft["brand_name"],
                 model_id=draft["model_id"],
                 model_name=draft["model_name"],
-                photo_file_id=draft["photo_file_id"],
+                photo_file_id=_batch_photo(draft, photos),
                 values=draft["values"],
                 free=draft["free"],
                 price=draft["price"],
