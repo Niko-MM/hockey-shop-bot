@@ -11,7 +11,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
-    ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -43,15 +43,21 @@ async def _offer(
     photo: str | None = None,
     fields: list[tuple[str, str]] | None = None,
 ) -> tuple[ShopBatch, dict[str, tuple[int, int]]]:
-    """Партия и {имя поля: (id поля, id значения)}. fields пустой — значений нет."""
+    """Партия и {имя поля: (id поля, id значения)}. fields пустой — значений нет.
+
+    photo — общее фото модели в model_photos, не колонка models.photo_file_id.
+    """
     model = ProductModel(
         category_id=category.id,
         brand_id=brand.id,
         name=model_name,
-        photo_file_id=photo,
     )
     session.add(model)
     await session.flush()
+    if photo is not None:
+        session.add(
+            ModelPhoto(model_id=model.id, value_id=None, file_id=photo, position=0)
+        )
     variant = Variant(model_id=model.id, signature=model_name)
     session.add(variant)
     await session.flush()
@@ -176,6 +182,7 @@ async def test_waiting_reservations_reduce_free(shop_session):
     assert item.free == 5
     assert item.price == 12990
     assert item.photo_file_id == "AgAC_fly"
+    assert item.photo_file_ids == ("AgAC_fly",)
     assert item.category_name == "Клюшки"
     assert item.brand_name == "Bauer"
     assert item.model_name == "Flylite"
@@ -188,6 +195,7 @@ async def test_waiting_reservations_reduce_free(shop_session):
     assert by_batch[bare.id].free == 1
     assert by_batch[bare.id].price == 1000
     assert by_batch[bare.id].photo_file_id is None
+    assert by_batch[bare.id].photo_file_ids == ()
 
 
 async def test_hidden_category_is_skipped(shop_session):
@@ -226,7 +234,11 @@ async def test_hidden_category_is_skipped(shop_session):
 
 
 async def test_photo_prefers_color_then_model(shop_session):
-    """Чёрный с фото цвета отдаёт его file_id. Белый без своего фото — фото модели. Без обоих — None."""
+    """Два фото цвета идут по position, photo_file_id — первое.
+
+    У цвета без снимков берутся общие фото модели. Нет ни тех, ни других — () и None.
+    Общее фото модели не подмешивается, когда у цвета есть свои.
+    """
     sticks = await _category(shop_session, "Клюшки")
     sticks.section = "sticks"
     city = ShopCity(name="Казань")
@@ -240,7 +252,6 @@ async def test_photo_prefers_color_then_model(shop_session):
         city=city,
         model_name="Vapor",
         remaining=2,
-        photo="model-vapor",
         fields=[("Цвет", "чёрный")],
     )
     white, _white_links = await _offer(
@@ -250,7 +261,6 @@ async def test_photo_prefers_color_then_model(shop_session):
         city=city,
         model_name="Supreme",
         remaining=1,
-        photo="model-supreme",
         fields=[("Цвет", "белый")],
     )
     plain, _plain_links = await _offer(
@@ -263,19 +273,50 @@ async def test_photo_prefers_color_then_model(shop_session):
         fields=[("Цвет", "синий")],
     )
     black_variant = await shop_session.get(Variant, black.variant_id)
-    assert black_variant is not None
-    shop_session.add(
-        ModelColorPhoto(
-            model_id=black_variant.model_id,
-            value_id=black_links["Цвет"][1],
-            file_id="color-black",
-        )
+    white_variant = await shop_session.get(Variant, white.variant_id)
+    assert black_variant is not None and white_variant is not None
+    shop_session.add_all(
+        [
+            ModelPhoto(
+                model_id=black_variant.model_id,
+                value_id=black_links["Цвет"][1],
+                file_id="color-second",
+                position=1,
+            ),
+            ModelPhoto(
+                model_id=black_variant.model_id,
+                value_id=black_links["Цвет"][1],
+                file_id="color-first",
+                position=0,
+            ),
+            ModelPhoto(
+                model_id=black_variant.model_id,
+                value_id=None,
+                file_id="model-ignored",
+                position=0,
+            ),
+            ModelPhoto(
+                model_id=white_variant.model_id,
+                value_id=None,
+                file_id="model-second",
+                position=1,
+            ),
+            ModelPhoto(
+                model_id=white_variant.model_id,
+                value_id=None,
+                file_id="model-first",
+                position=0,
+            ),
+        ]
     )
     await shop_session.flush()
 
     items = await StockLoader().load(shop_session, "sticks")
 
     by_batch = {item.batch_id: item for item in items}
-    assert by_batch[black.id].photo_file_id == "color-black"
-    assert by_batch[white.id].photo_file_id == "model-supreme"
+    assert by_batch[black.id].photo_file_ids == ("color-first", "color-second")
+    assert by_batch[black.id].photo_file_id == "color-first"
+    assert by_batch[white.id].photo_file_ids == ("model-first", "model-second")
+    assert by_batch[white.id].photo_file_id == "model-first"
+    assert by_batch[plain.id].photo_file_ids == ()
     assert by_batch[plain.id].photo_file_id is None

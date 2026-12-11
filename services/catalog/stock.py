@@ -14,7 +14,7 @@ from db.shop_models import (
     Brand,
     Category,
     CategoryAttribute,
-    ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -29,7 +29,8 @@ class StockItem:
     """Одна партия на витрине.
 
     values — поле категории → (id значения, имя поля, значение).
-    photo_file_id — фото цвета партии, иначе фото модели, иначе None.
+    photo_file_ids — фото цвета партии, иначе общие фото модели, иначе пусто.
+    photo_file_id — первое из них, иначе None.
     free — штуки, которые ещё не держат брони waiting. price — цена продажи в рублях.
     """
 
@@ -44,6 +45,15 @@ class StockItem:
     values: dict[int, tuple[int, str, str]]
     free: int
     price: int
+    photo_file_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Один file_id в старом вызове становится альбомом из одного снимка."""
+        if self.photo_file_ids:
+            object.__setattr__(self, "photo_file_id", self.photo_file_ids[0])
+            return
+        if self.photo_file_id is not None:
+            object.__setattr__(self, "photo_file_ids", (self.photo_file_id,))
 
 
 class StockLoader:
@@ -53,11 +63,11 @@ class StockLoader:
         """Партии раздела, которые покупатель ещё может взять.
 
         Первый запрос: остаток партии минус сумма броней waiting (подзапрос с GROUP BY).
-        Второй: фото цветов моделей раздела. Скрытая категория и free <= 0 не попадают.
+        Второй: все фото моделей раздела из model_photos. Скрытая категория и free <= 0 не попадают.
         Нет значений полей — пустой values.
         """
         rows = (await session.execute(_stock_statement(section))).mappings().all()
-        photos = await _color_photos(session, section)
+        photos = await _model_photos(session, section)
         return _collect(rows, photos)
 
 
@@ -84,7 +94,6 @@ def _stock_statement(section: str) -> Select:
             Brand.name.label("brand_name"),
             ProductModel.id.label("model_id"),
             ProductModel.name.label("model_name"),
-            ProductModel.photo_file_id.label("photo_file_id"),
             CategoryAttribute.id.label("attr_id"),
             CategoryAttribute.name.label("attr_name"),
             AttributeValue.id.label("value_id"),
@@ -107,36 +116,44 @@ def _stock_statement(section: str) -> Select:
     )
 
 
-async def _color_photos(session: AsyncSession, section: str) -> dict[tuple[int, int], str]:
-    """Фото цветов моделей раздела: (модель, значение цвета) → file_id."""
+async def _model_photos(
+    session: AsyncSession, section: str
+) -> dict[tuple[int, int | None], tuple[str, ...]]:
+    """Все фото моделей раздела: (модель, цвет или None) → file_id по position, id."""
     rows = (
         await session.execute(
-            select(
-                ModelColorPhoto.model_id,
-                ModelColorPhoto.value_id,
-                ModelColorPhoto.file_id,
-            )
-            .join(ProductModel, ProductModel.id == ModelColorPhoto.model_id)
+            select(ModelPhoto.model_id, ModelPhoto.value_id, ModelPhoto.file_id)
+            .join(ProductModel, ProductModel.id == ModelPhoto.model_id)
             .join(Category, Category.id == ProductModel.category_id)
             .where(
                 Category.section == section,
                 Category.is_hidden.is_(False),
             )
+            .order_by(ModelPhoto.position, ModelPhoto.id)
         )
     ).all()
-    return {(model_id, value_id): file_id for model_id, value_id, file_id in rows}
+    grouped: dict[tuple[int, int | None], list[str]] = {}
+    for model_id, value_id, file_id in rows:
+        grouped.setdefault((int(model_id), value_id), []).append(file_id)
+    return {key: tuple(file_ids) for key, file_ids in grouped.items()}
 
 
-def _batch_photo(draft: dict, photos: dict[tuple[int, int], str]) -> str | None:
-    """Фото цвета партии, если оно есть, иначе общее фото модели."""
-    model_photo = draft["photo_file_id"]
+def _batch_photos(
+    draft: dict, photos: dict[tuple[int, int | None], tuple[str, ...]]
+) -> tuple[str, ...]:
+    """Фото цвета партии, если они есть, иначе общие фото модели."""
+    model_id = draft["model_id"]
     for value_id, name, _raw in draft["values"].values():
-        if name == "Цвет":
-            return photos.get((draft["model_id"], value_id)) or model_photo
-    return model_photo
+        if name != "Цвет":
+            continue
+        color = photos.get((model_id, value_id))
+        if color:
+            return color
+        break
+    return photos.get((model_id, None), ())
 
 
-def _collect(rows, photos: dict[tuple[int, int], str]) -> list[StockItem]:
+def _collect(rows, photos: dict[tuple[int, int | None], tuple[str, ...]]) -> list[StockItem]:
     """Склеивает строки полей в одну позицию и выкидывает то, что уже не свободно."""
     drafts: dict[int, dict] = {}
     order: list[int] = []
@@ -159,7 +176,6 @@ def _collect(rows, photos: dict[tuple[int, int], str]) -> list[StockItem]:
                 "brand_name": row["brand_name"],
                 "model_id": int(row["model_id"]),
                 "model_name": row["model_name"],
-                "photo_file_id": row["photo_file_id"],
                 "values": {},
                 "free": free,
                 "price": int(Decimal(row["price"])),
@@ -176,6 +192,7 @@ def _collect(rows, photos: dict[tuple[int, int], str]) -> list[StockItem]:
     items: list[StockItem] = []
     for batch_id in order:
         draft = drafts[batch_id]
+        photo_file_ids = _batch_photos(draft, photos)
         items.append(
             StockItem(
                 batch_id=draft["batch_id"],
@@ -185,10 +202,11 @@ def _collect(rows, photos: dict[tuple[int, int], str]) -> list[StockItem]:
                 brand_name=draft["brand_name"],
                 model_id=draft["model_id"],
                 model_name=draft["model_name"],
-                photo_file_id=_batch_photo(draft, photos),
+                photo_file_id=photo_file_ids[0] if photo_file_ids else None,
                 values=draft["values"],
                 free=draft["free"],
                 price=draft["price"],
+                photo_file_ids=photo_file_ids,
             )
         )
     return items
