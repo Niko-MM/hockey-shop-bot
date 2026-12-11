@@ -133,7 +133,9 @@ class StatsRepository:
         return StatsSummary(
             total_users=await self._count(BotUser),
             new_users=await self._count(BotUser, *_from(BotUser.first_seen_at, since)),
-            active_users=await self._count(BotUser, *_from(BotUser.last_seen_at, since)),
+            active_users=await self._count(
+                BotUser, *_from(BotUser.last_seen_at, since)
+            ),
             ordered_users=ordered_users,
             repeat_users=repeat_users,
             catalog_orders=catalog_orders,
@@ -315,6 +317,6 @@ def _process_line(minutes: float | None) -> str:
         return "⏱ Среднее время обработки: —"
     total = max(0, int(round(minutes)))
     if total < 60:
-        return f"⏱ Среднее время обработки: {total} мин"
+        return f"⏱ Среднее время обработки заявки: {total} мин"
     hours, mins = divmod(total, 60)
     return f"⏱ Среднее время обработки: {hours} ч {mins} мин"
