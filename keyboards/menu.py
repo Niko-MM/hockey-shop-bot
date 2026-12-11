@@ -42,10 +42,6 @@ def owner_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 
-def main_menu() -> ReplyKeyboardMarkup:
-    return staff_menu()
-
-
 def repaired_kind_menu() -> ReplyKeyboardMarkup:
     keyboard = [[KeyboardButton(text=BTN_KIND_PLAYER), KeyboardButton(text=BTN_KIND_GOALIE)]]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
