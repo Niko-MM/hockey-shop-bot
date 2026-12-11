@@ -1,6 +1,6 @@
 """Правило показа фото: один цвет сразу после модели, несколько — после цвета."""
 
-from services.catalog.photo import photo_for
+from services.catalog.photo import photo_for, photos_for
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem
 
@@ -113,3 +113,11 @@ def test_accessory_shows_photo_after_model():
     assert photo_for([tape], Selection(section="accessories", brand_id=1)) is None
     chosen = Selection(section="accessories", brand_id=1, model_id=8)
     assert photo_for([tape], chosen) == "tape-photo"
+
+
+def test_three_photos_return_all_file_ids():
+    """Позиция с тремя снимками отдаёт кортеж из трёх file_id."""
+    stick = _item(photo_file_ids=("shot-1", "shot-2", "shot-3"))
+    selection = Selection(section="sticks", category_id=1, brand_id=1, model_id=8)
+
+    assert photos_for([stick], selection) == ("shot-1", "shot-2", "shot-3")
