@@ -1,4 +1,4 @@
-"""Карточка товара: текст, фото и переход сообщения. Клавиатуры витрины."""
+"""Карточка товара: текст, фото, альбом и переход сообщения. Клавиатуры витрины."""
 
 from urllib.parse import quote
 
@@ -39,6 +39,7 @@ def test_card_lists_fields_price_and_quantity():
     card = ProductCard.from_items([item], Selection(section="gear", model_id=3, qty=1))
 
     assert card.photo_file_id == "AgAC_helm"
+    assert card.photo_file_ids == ("AgAC_helm",)
     assert card.text == (
         "Bauer · Re-Akt\n"
         "Размер: M\n"
@@ -89,6 +90,7 @@ def test_card_skips_items_outside_selection():
     )
 
     assert card.photo_file_id == "AgAC_helm"
+    assert card.photo_file_ids == ("AgAC_helm",)
     assert "Re-Akt" in card.text
     assert "Tacks" not in card.text
     assert "18 000 ₽" in card.text
@@ -102,7 +104,30 @@ def test_empty_card_says_section_is_empty():
 
     assert card.text == "Форма.\n\nПока нет."
     assert card.photo_file_id is None
+    assert card.photo_file_ids == ()
     assert card.seller_text == ""
+
+
+def test_card_photo_file_ids_come_from_the_chosen_item():
+    """Все фото выбранной позиции. photo_file_id — первое. Чужая модель не мешает.
+
+    Старый вызов с одним file_id остаётся альбомом из одного снимка.
+    """
+    bare = _item(batch_id=1, photo_file_id=None)
+    chosen = _item(batch_id=2, photo_file_ids=("a", "b", "c"))
+    other = _item(batch_id=3, model_id=9, model_name="Tacks", photo_file_ids=("x", "y"))
+    card = ProductCard.from_items(
+        [other, bare, chosen],
+        Selection(section="gear", model_id=3, qty=1),
+    )
+
+    assert card.photo_file_ids == ("a", "b", "c")
+    assert card.photo_file_id == "a"
+
+    single = ProductCard("текст", "legacy", "продавцу")
+    assert single.photo_file_id == "legacy"
+    assert single.photo_file_ids == ("legacy",)
+    assert ProductCard("текст", None, "").photo_file_ids == ()
 
 
 class _Photo:
@@ -110,10 +135,54 @@ class _Photo:
         self.file_id = file_id
 
 
+class _Chat:
+    def __init__(self, chat_id: int) -> None:
+        self.id = chat_id
+
+
+class _Outgoing:
+    def __init__(self, message_id: int) -> None:
+        self.message_id = message_id
+
+
+class _Bot:
+    def __init__(self, *, fail_delete: bool = False) -> None:
+        self.calls: list[tuple] = []
+        self.fail_delete = fail_delete
+        self._next_id = 100
+
+    async def delete_messages(self, chat_id: int, message_ids: list[int]) -> bool:
+        self.calls.append(("delete_messages", chat_id, list(message_ids)))
+        if self.fail_delete:
+            raise TelegramBadRequest(
+                method=SendMessage(chat_id=chat_id, text="удалить"),
+                message="Bad Request: message to delete not found",
+            )
+        return True
+
+    async def send_media_group(self, chat_id: int, media) -> list[_Outgoing]:
+        self.calls.append(("send_media_group", chat_id, media))
+        sent: list[_Outgoing] = []
+        for _item in media:
+            self._next_id += 1
+            sent.append(_Outgoing(self._next_id))
+        return sent
+
+
 class _Message:
-    def __init__(self, photo: list | None = None) -> None:
+    def __init__(
+        self,
+        photo: list | None = None,
+        *,
+        bot: _Bot | None = None,
+        chat_id: int = 1,
+        message_id: int = 1,
+    ) -> None:
         self.photo = photo or []
         self.calls: list[tuple] = []
+        self.bot = bot
+        self.chat = _Chat(chat_id)
+        self.message_id = message_id
 
     async def delete(self) -> None:
         self.calls.append(("delete",))
@@ -252,6 +321,131 @@ async def test_missing_message_only_answers_callback():
     await CardPresenter().show(callback, "вопрос", None, photo="AgAC")
 
     assert callback.answered
+
+
+@pytest.mark.asyncio
+async def test_album_sends_group_then_text_with_buttons():
+    """Два и больше фото — один альбом без подписи, затем текст с кнопками. Возврат — id альбома."""
+    bot = _Bot()
+    message = _Message(bot=bot, chat_id=4, message_id=8)
+    callback = _Callback(message)
+
+    ids = await CardPresenter().show(
+        callback, "карточка", "kb", photos=("one", "two", "three")
+    )
+
+    assert callback.answered
+    assert ids == (101, 102, 103)
+    assert message.calls == [("delete",), ("answer", "карточка", "kb")]
+    kind, chat_id, media = bot.calls[0]
+    assert bot.calls[1:] == []
+    assert (kind, chat_id) == ("send_media_group", 4)
+    assert [item.media for item in media] == ["one", "two", "three"]
+    assert all(item.caption is None for item in media)
+
+
+@pytest.mark.asyncio
+async def test_single_photo_in_photos_stays_on_the_old_path():
+    """Один снимок в photos — как photo=: кадр меняется, альбом не уходит."""
+    message = _Message([_Photo("old")])
+    callback = _Callback(message)
+
+    returned = await CardPresenter().show(callback, "новая", "kb", photos=("new",))
+
+    assert returned == ()
+    assert message.calls == [("edit_media", "new", "новая", "kb")]
+
+
+@pytest.mark.asyncio
+async def test_question_without_photo_drops_album_and_keeps_text():
+    """С альбома на шаг без фото — альбом удалён, текст вопроса остаётся на месте."""
+    bot = _Bot()
+    presenter = CardPresenter()
+    card = _Message(bot=bot, chat_id=4)
+    ids = await presenter.show(_Callback(card), "карточка", "kb", photos=("one", "two"))
+    question = _Message(bot=bot, chat_id=4, message_id=40)
+    bot.calls.clear()
+
+    returned = await presenter.show(_Callback(question), "вопрос", "kb2", album=ids)
+
+    assert returned == ()
+    assert bot.calls == [("delete_messages", 4, list(ids))]
+    assert question.calls == [("edit_text", "вопрос", "kb2")]
+
+
+@pytest.mark.asyncio
+async def test_one_photo_after_album_drops_it_and_sends_photo():
+    """С альбома на одно фото — альбом удалён, дальше прежняя замена сообщением с кадром."""
+    bot = _Bot()
+    presenter = CardPresenter()
+    card = _Message(bot=bot, chat_id=4)
+    ids = await presenter.show(_Callback(card), "карточка", "kb", photos=("one", "two"))
+    step = _Message(bot=bot, chat_id=4, message_id=40)
+    bot.calls.clear()
+
+    returned = await presenter.show(_Callback(step), "одно", "kb2", photo="solo", album=ids)
+
+    assert returned == ()
+    assert bot.calls == [("delete_messages", 4, list(ids))]
+    assert step.calls == [("delete",), ("answer_photo", "solo", "одно", "kb2")]
+
+
+@pytest.mark.asyncio
+async def test_same_album_only_edits_the_text():
+    """Те же снимки и живой альбом — правится текст, альбом не пересылается."""
+    bot = _Bot()
+    presenter = CardPresenter()
+    first = _Message(bot=bot, chat_id=4)
+    ids = await presenter.show(_Callback(first), "карточка", "kb", photos=("one", "two"))
+    again = _Message(bot=bot, chat_id=4, message_id=40)
+    bot.calls.clear()
+
+    returned = await presenter.show(
+        _Callback(again), "ещё", "kb2", photos=("one", "two"), album=ids
+    )
+
+    assert returned == ids
+    assert again.calls == [("edit_text", "ещё", "kb2")]
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+async def test_other_photos_replace_the_album():
+    """Другие снимки при живом альбоме — старый удаляется, уходит новый."""
+    bot = _Bot()
+    presenter = CardPresenter()
+    first = _Message(bot=bot, chat_id=4)
+    ids = await presenter.show(_Callback(first), "карточка", "kb", photos=("one", "two"))
+    nxt = _Message(bot=bot, chat_id=4, message_id=40)
+    bot.calls.clear()
+
+    fresh = await presenter.show(
+        _Callback(nxt), "другая", "kb2", photos=("three", "four"), album=ids
+    )
+
+    assert fresh == (103, 104)
+    assert fresh != ids
+    assert bot.calls[0] == ("delete_messages", 4, list(ids))
+    kind, chat_id, media = bot.calls[1]
+    assert (kind, chat_id) == ("send_media_group", 4)
+    assert [item.media for item in media] == ["three", "four"]
+    assert nxt.calls == [("delete",), ("answer", "другая", "kb2")]
+
+
+@pytest.mark.asyncio
+async def test_failed_album_delete_still_shows_the_question():
+    """delete_messages упал — вопрос без фото всё равно остаётся на месте."""
+    bot = _Bot(fail_delete=True)
+    presenter = CardPresenter()
+    first = _Message(bot=bot, chat_id=4)
+    ids = await presenter.show(_Callback(first), "карточка", "kb", photos=("one", "two"))
+    question = _Message(bot=bot, chat_id=4, message_id=40)
+
+    returned = await presenter.show(_Callback(question), "вопрос", "kb2", album=ids)
+
+    assert returned == ()
+    assert ("delete_messages", 4, list(ids)) in bot.calls
+    assert question.calls == [("edit_text", "вопрос", "kb2")]
 
 
 def test_step_and_card_keyboards():
