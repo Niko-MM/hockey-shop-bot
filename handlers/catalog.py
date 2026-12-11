@@ -18,6 +18,7 @@ from keyboards.catalog import card_keyboard, seller_keyboard, step_keyboard
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
+from services.catalog.photo import photo_for
 from services.catalog.pipeline import Pipeline
 from services.catalog.reservation import ReservationService
 from services.catalog.sections import SectionSpec, section_spec
@@ -151,10 +152,11 @@ async def _show_card(
     target: Message | CallbackQuery,
     items: list[StockItem],
     selection: Selection,
+    photo: str | None,
 ) -> None:
     card = ProductCard.from_items(items, selection)
     can_reserve = selection.qty > 0 and any(selection.matches(item) for item in items)
-    await _show(target, card.text, card_keyboard(can_reserve), card.photo_file_id)
+    await _show(target, card.text, card_keyboard(can_reserve), photo)
 
 
 async def _show_next(
@@ -167,15 +169,16 @@ async def _show_next(
     pipeline = Pipeline(spec)
     step = pipeline.next_step(items, selection)
     await state.set_data(selection.to_state())
+    photo = photo_for(items, selection)
     if step is None:
-        await _show_card(target, items, selection)
+        await _show_card(target, items, selection, photo)
         return
     matched = pipeline.filter(items, selection)
     await _show(
         target,
         step.question(selection, matched),
         step_keyboard(step.options(matched), step.key, back=_has_progress(selection)),
-        None,
+        photo,
     )
 
 
