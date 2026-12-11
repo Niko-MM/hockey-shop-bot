@@ -20,6 +20,7 @@ from db.shop_models import (
 )
 from services.catalog.reservation import ReservationService
 from services.catalog.selection import Selection
+from services.catalog.stock import StockItem
 
 pytestmark = pytest.mark.asyncio
 
@@ -208,7 +209,10 @@ async def test_gear_helmet_reservation_holds_last_piece(shop_session):
 
 
 async def test_reserve_splits_stick_qty_across_batches(shop_session):
-    """Три клюшки — две брони waiting: сначала дешёвая партия, потом следующая, со своей ценой."""
+    """Три клюшки — две брони waiting: сначала дешёвая партия, потом следующая, со своей ценой.
+
+    У обеих броней заказа один order_no — id первой.
+    """
     category, city, brand = await _place(shop_session, "Клюшки", "sticks", "CCM")
     _model, batches, links = await _sell(
         shop_session,
@@ -239,7 +243,10 @@ async def test_reserve_splits_stick_qty_across_batches(shop_session):
         (batches[0].id, 1, 10000, "waiting"),
         (batches[1].id, 2, 12000, "waiting"),
     ]
-    assert [row.id for row in await _stored(shop_session)] == [row.id for row in created]
+    assert created[0].order_no == created[1].order_no == created[0].id
+    stored = await _stored(shop_session)
+    assert [row.id for row in stored] == [row.id for row in created]
+    assert [row.order_no for row in stored] == [created[0].id, created[0].id]
 
 
 async def test_accessories_reservation_uses_same_path(shop_session):
@@ -273,3 +280,68 @@ async def test_accessories_reservation_uses_same_path(shop_session):
     selection.qty = 1
     assert await service.reserve(selection, customer) == []
     assert len(await _stored(shop_session)) == 1
+
+
+async def test_stale_stock_does_not_take_the_last_piece(shop_session, monkeypatch):
+    """Устаревший остаток: снимок до чужой брони последней штуки не создаёт вторую waiting."""
+    category, city, brand = await _place(shop_session, "Шлемы", "gear", "Bauer")
+    model, batches, links = await _sell(
+        shop_session,
+        category,
+        brand,
+        city,
+        "Re-Akt",
+        [(1, "18000.00")],
+        fields=[("Размер", "M")],
+    )
+    holder = Customer(telegram_id=1, name="Чужой", username=None)
+    shop_session.add(holder)
+    await shop_session.flush()
+    shop_session.add(
+        ShopReservation(
+            batch_id=batches[0].id,
+            customer_id=holder.id,
+            quantity=1,
+            unit_price=Decimal("18000"),
+            status="waiting",
+        )
+    )
+    await shop_session.flush()
+    attr_id, value_id = links["Размер"]
+    snapshot = StockItem(
+        batch_id=batches[0].id,
+        category_id=category.id,
+        category_name=category.name,
+        brand_id=brand.id,
+        brand_name=brand.name,
+        model_id=model.id,
+        model_name=model.name,
+        photo_file_id=None,
+        values={attr_id: (value_id, "Размер", "M")},
+        free=1,
+        price=18000,
+    )
+
+    async def _load(self, session, section):
+        return [snapshot]
+
+    monkeypatch.setattr("services.catalog.reservation.StockLoader.load", _load)
+    service = ReservationService(shop_session)
+    customer = await service.customer_for(_User(42, "Максим", "max"))
+    assert customer is not None
+    created = await service.reserve(
+        Selection(
+            section="gear",
+            category_id=category.id,
+            brand_id=brand.id,
+            model_id=model.id,
+            picked=[(attr_id, value_id)],
+            qty=1,
+        ),
+        customer,
+    )
+    assert created == []
+    stored = await _stored(shop_session)
+    assert len(stored) == 1
+    assert stored[0].status == "waiting"
+    assert stored[0].customer_id == holder.id

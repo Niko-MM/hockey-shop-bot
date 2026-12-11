@@ -9,16 +9,16 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.shop_models import Customer, ReservationStatus, ShopReservation
+from db.shop_models import Customer, ReservationStatus, ShopBatch, ShopReservation
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem, StockLoader
 
 
 class ReservationService:
-    """Держит штуки за покупателем. Сессию не коммитит."""
+    """Держит штуки за покупателем. Сессию не коммитит: вызывающий коммитит сразу, до Telegram."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -59,6 +59,10 @@ class ReservationService:
         бронь waiting, уже записанная здесь, уменьшает free.
         Штук меньше, чем просит выбор — пустой список, строки не создаются.
         Хватает — по партии одна бронь waiting со своей unit_price, в порядке партий.
+        После записи остаток перечитывается: remaining минус сумма waiting.
+        Если по партии ушли в минус — новые строки удаляются, возвращается пустой список.
+        Иначе у всех броней заказа order_no равен id первой.
+        Вызывающий коммитит сразу, до Telegram.
         """
         if selection.qty <= 0:
             return []
@@ -67,8 +71,18 @@ class ReservationService:
         if sum(item.free for item in matched) < selection.qty:
             return []
         created = _allocate(matched, selection.qty, customer)
+        if not created:
+            return []
         self.session.add_all(created)
         await self.session.flush()
+        if await _overdrawn(self.session, created):
+            for row in created:
+                await self.session.delete(row)
+            await self.session.flush()
+            return []
+        first_id = created[0].id
+        for row in created:
+            row.order_no = first_id
         return created
 
 
@@ -97,3 +111,26 @@ def _allocate(
         if left <= 0:
             break
     return created
+
+
+async def _overdrawn(session: AsyncSession, created: list[ShopReservation]) -> bool:
+    """True, если после записи remaining минус сумма waiting по партии меньше нуля."""
+    batch_ids = [row.batch_id for row in created]
+    held = (
+        select(
+            ShopReservation.batch_id.label("batch_id"),
+            func.sum(ShopReservation.quantity).label("held_qty"),
+        )
+        .where(
+            ShopReservation.batch_id.in_(batch_ids),
+            ShopReservation.status == ReservationStatus.WAITING,
+        )
+        .group_by(ShopReservation.batch_id)
+        .subquery()
+    )
+    free = await session.scalars(
+        select(ShopBatch.remaining_quantity - func.coalesce(held.c.held_qty, 0))
+        .outerjoin(held, held.c.batch_id == ShopBatch.id)
+        .where(ShopBatch.id.in_(batch_ids))
+    )
+    return any(int(value) < 0 for value in free)
