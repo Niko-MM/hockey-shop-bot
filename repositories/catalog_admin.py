@@ -13,6 +13,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -51,6 +52,17 @@ def _delete_block(is_system: bool, reservation_count: int) -> str | None:
     if reservation_count:
         return f"есть история броней: {reservation_count} — только скрыть"
     return None
+
+
+# В одном альбоме Telegram не больше 10 фото (send_media_group).
+_PHOTO_LIMIT = 10
+
+
+def _photo_slot(value_id: int):
+    """0 — общее фото модели (value_id IS NULL), иначе фото этого значения."""
+    if value_id == 0:
+        return ModelPhoto.value_id.is_(None)
+    return ModelPhoto.value_id == value_id
 
 
 @dataclass(frozen=True)
@@ -158,7 +170,7 @@ class CatalogAdmin:
         await self._session.flush()
 
     async def delete_category(self, category_id: int) -> None:
-        """Удаляет категорию и каскадно фото цветов, модели, варианты, значения и партии.
+        """Удаляет категорию и каскадно фото моделей и цветов, модели, варианты, значения и партии.
 
         Системная — CategoryProtectedError. Есть брони — CategoryInUseError, ничего не стирает.
         Нет такой категории — ничего не делает.
@@ -194,6 +206,13 @@ class CatalogAdmin:
             photo_match.append(ModelColorPhoto.value_id.in_(value_ids))
         if photo_match:
             await self._session.execute(delete(ModelColorPhoto).where(or_(*photo_match)))
+        album_match = []
+        if model_ids:
+            album_match.append(ModelPhoto.model_id.in_(model_ids))
+        if value_ids:
+            album_match.append(ModelPhoto.value_id.in_(value_ids))
+        if album_match:
+            await self._session.execute(delete(ModelPhoto).where(or_(*album_match)))
 
         if variant_ids:
             await self._session.execute(
@@ -231,14 +250,7 @@ class CatalogAdmin:
             .select_from(ProductModel)
             .where(ProductModel.category_id == category_id)
         )
-        models_with_photo = await self._count(
-            select(func.count())
-            .select_from(ProductModel)
-            .where(
-                ProductModel.category_id == category_id,
-                ProductModel.photo_file_id.is_not(None),
-            )
-        )
+        models_with_photo = len(await self._general_photo_model_ids(category_id))
         variant_count = await self._count(
             select(func.count())
             .select_from(Variant)
@@ -301,7 +313,7 @@ class CatalogAdmin:
         return freed
 
     async def models(self, category_id: int) -> list[ModelView]:
-        """Модели категории по имени фирмы и модели. has_photo — есть ли photo_file_id."""
+        """Модели категории по имени фирмы и модели. has_photo — есть общее фото."""
         rows = (
             await self._session.execute(
                 select(ProductModel, Brand.name)
@@ -311,6 +323,7 @@ class CatalogAdmin:
             )
         ).all()
         color_counts = await self._color_counts(category_id)
+        photographed = await self._general_photo_model_ids(category_id)
         views: list[ModelView] = []
         for model, brand_name in rows:
             total, with_photo = color_counts.get(model.id, (0, 0))
@@ -319,32 +332,80 @@ class CatalogAdmin:
                     id=model.id,
                     brand_name=brand_name,
                     name=model.name,
-                    has_photo=bool(model.photo_file_id),
+                    has_photo=model.id in photographed,
                     colors_total=total,
                     colors_with_photo=with_photo,
                 )
             )
         return views
 
-    async def set_photo(self, model_id: int, file_id: str) -> None:
-        """Пишет photo_file_id модели. Нет модели — ничего не делает."""
-        model = await self._session.get(ProductModel, model_id)
-        if model is None:
-            return
-        model.photo_file_id = file_id
+    async def photos(self, model_id: int, value_id: int = 0) -> list[str]:
+        """file_id слота по position, id. value_id 0 — общие фото (value_id IS NULL)."""
+        rows = await self._session.scalars(
+            select(ModelPhoto.file_id)
+            .where(ModelPhoto.model_id == model_id, _photo_slot(value_id))
+            .order_by(ModelPhoto.position, ModelPhoto.id)
+        )
+        return list(rows.all())
+
+    async def add_photo(self, model_id: int, value_id: int, file_id: str) -> int:
+        """Добавляет снимок в конец слота. В слоте не больше 10, иначе файл не пишется.
+
+        Возвращает, сколько фото в слоте стало. Первый снимок пишет в старые колонки.
+        """
+        count = await self._count(
+            select(func.count())
+            .select_from(ModelPhoto)
+            .where(ModelPhoto.model_id == model_id, _photo_slot(value_id))
+        )
+        if count >= _PHOTO_LIMIT:
+            return count
+        max_position = await self._session.scalar(
+            select(func.max(ModelPhoto.position)).where(
+                ModelPhoto.model_id == model_id,
+                _photo_slot(value_id),
+            )
+        )
+        self._session.add(
+            ModelPhoto(
+                model_id=model_id,
+                value_id=None if value_id == 0 else value_id,
+                file_id=file_id,
+                position=0 if max_position is None else int(max_position) + 1,
+            )
+        )
+        await self._session.flush()
+        await self._mirror_first(model_id, value_id)
+        await self._session.flush()
+        return count + 1
+
+    async def clear_photos(self, model_id: int, value_id: int = 0) -> None:
+        """Снимает фото слота и очищает зеркало первого снимка."""
+        await self._session.execute(
+            delete(ModelPhoto).where(
+                ModelPhoto.model_id == model_id,
+                _photo_slot(value_id),
+            )
+        )
+        await self._mirror_first(model_id, value_id)
         await self._session.flush()
 
-    async def clear_photo(self, model_id: int) -> None:
-        """Очищает photo_file_id модели. Нет модели — ничего не делает."""
-        model = await self._session.get(ProductModel, model_id)
-        if model is None:
+    async def set_photo(self, model_id: int, file_id: str) -> None:
+        """Заменяет общие фото модели одним снимком. Нет модели — ничего не делает."""
+        if await self._session.get(ProductModel, model_id) is None:
             return
-        model.photo_file_id = None
-        await self._session.flush()
+        await self.clear_photos(model_id)
+        await self.add_photo(model_id, 0, file_id)
+
+    async def clear_photo(self, model_id: int) -> None:
+        """Снимает общие фото модели. Нет модели — ничего не делает."""
+        if await self._session.get(ProductModel, model_id) is None:
+            return
+        await self.clear_photos(model_id)
 
     async def colors(self, model_id: int) -> list[ColorView]:
         """Значения «Цвет» из вариантов модели. Один цвет на нескольких вариантах — одна строка."""
-        has_photo = func.max(case((ModelColorPhoto.id.is_not(None), 1), else_=0))
+        has_photo = func.max(case((ModelPhoto.id.is_not(None), 1), else_=0))
         rows = (
             await self._session.execute(
                 select(AttributeValue.id, AttributeValue.value, has_photo)
@@ -353,10 +414,10 @@ class CatalogAdmin:
                 .join(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
                 .join(AttributeValue, AttributeValue.id == VariantValue.value_id)
                 .outerjoin(
-                    ModelColorPhoto,
+                    ModelPhoto,
                     and_(
-                        ModelColorPhoto.model_id == Variant.model_id,
-                        ModelColorPhoto.value_id == AttributeValue.id,
+                        ModelPhoto.model_id == Variant.model_id,
+                        ModelPhoto.value_id == AttributeValue.id,
                     ),
                 )
                 .where(
@@ -373,30 +434,13 @@ class CatalogAdmin:
         ]
 
     async def set_color_photo(self, model_id: int, value_id: int, file_id: str) -> None:
-        """Пишет file_id цвета. Повтор по той же паре заменяет строку, а не добавляет."""
-        photo = await self._session.scalar(
-            select(ModelColorPhoto).where(
-                ModelColorPhoto.model_id == model_id,
-                ModelColorPhoto.value_id == value_id,
-            )
-        )
-        if photo is None:
-            self._session.add(
-                ModelColorPhoto(model_id=model_id, value_id=value_id, file_id=file_id)
-            )
-        else:
-            photo.file_id = file_id
-        await self._session.flush()
+        """Заменяет фото цвета одним снимком. Повтор не копит строки зеркала."""
+        await self.clear_photos(model_id, value_id)
+        await self.add_photo(model_id, value_id, file_id)
 
     async def clear_color_photo(self, model_id: int, value_id: int) -> None:
-        """Удаляет фото цвета. Нет строки — ничего не делает."""
-        await self._session.execute(
-            delete(ModelColorPhoto).where(
-                ModelColorPhoto.model_id == model_id,
-                ModelColorPhoto.value_id == value_id,
-            )
-        )
-        await self._session.flush()
+        """Снимает фото цвета. Пустой слот не трогает остальные."""
+        await self.clear_photos(model_id, value_id)
 
     async def _model_counts(self) -> dict[int, int]:
         rows = (
@@ -484,9 +528,53 @@ class CatalogAdmin:
     async def _ids(self, statement) -> list[int]:
         return list(await self._session.scalars(statement))
 
+    async def _general_photo_model_ids(self, category_id: int) -> set[int]:
+        """Модели категории, у которых есть общее фото (value_id IS NULL)."""
+        rows = await self._session.scalars(
+            select(ModelPhoto.model_id)
+            .join(ProductModel, ProductModel.id == ModelPhoto.model_id)
+            .where(
+                ProductModel.category_id == category_id,
+                ModelPhoto.value_id.is_(None),
+            )
+            .distinct()
+        )
+        return set(rows.all())
+
+    async def _mirror_first(self, model_id: int, value_id: int) -> None:
+        """Первый снимок слота пишет в photo_file_id или model_color_photos. Пусто — очищает."""
+        first = await self._session.scalar(
+            select(ModelPhoto.file_id)
+            .where(ModelPhoto.model_id == model_id, _photo_slot(value_id))
+            .order_by(ModelPhoto.position, ModelPhoto.id)
+            .limit(1)
+        )
+        if value_id == 0:
+            model = await self._session.get(ProductModel, model_id)
+            if model is None:
+                return
+            model.photo_file_id = first
+            return
+        current = await self._session.scalar(
+            select(ModelColorPhoto).where(
+                ModelColorPhoto.model_id == model_id,
+                ModelColorPhoto.value_id == value_id,
+            )
+        )
+        if first is None:
+            if current is not None:
+                await self._session.delete(current)
+            return
+        if current is None:
+            self._session.add(
+                ModelColorPhoto(model_id=model_id, value_id=value_id, file_id=first)
+            )
+            return
+        current.file_id = first
+
     async def _color_counts(self, category_id: int) -> dict[int, tuple[int, int]]:
         """model_id → (сколько разных «Цвет» в вариантах, сколько из них с фото)."""
-        with_photo = case((ModelColorPhoto.id.is_not(None), AttributeValue.id), else_=None)
+        with_photo = case((ModelPhoto.id.is_not(None), AttributeValue.id), else_=None)
         rows = (
             await self._session.execute(
                 select(
@@ -500,10 +588,10 @@ class CatalogAdmin:
                 .join(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
                 .join(AttributeValue, AttributeValue.id == VariantValue.value_id)
                 .outerjoin(
-                    ModelColorPhoto,
+                    ModelPhoto,
                     and_(
-                        ModelColorPhoto.model_id == Variant.model_id,
-                        ModelColorPhoto.value_id == AttributeValue.id,
+                        ModelPhoto.model_id == Variant.model_id,
+                        ModelPhoto.value_id == AttributeValue.id,
                     ),
                 )
                 .where(

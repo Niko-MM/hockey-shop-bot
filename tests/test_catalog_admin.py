@@ -12,6 +12,7 @@ from db.shop_models import (
     CategoryAttribute,
     Customer,
     ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -320,9 +321,11 @@ async def test_sold_reservation_blocks_delete(shop_session):
     """Проданная бронь — история: удалить нельзя, в причине число броней."""
     category = await _category(shop_session, "Щитки")
     _brand, model, _variant, batch, _value_id = await _linked(shop_session, category)
-    model.photo_file_id = "AgAC_pads"
     customer = Customer(telegram_id=501, name="Иван")
     shop_session.add(customer)
+    shop_session.add(
+        ModelPhoto(model_id=model.id, value_id=None, file_id="AgAC_pads", position=0)
+    )
     await shop_session.flush()
     shop_session.add(_reserve(batch, customer, ReservationStatus.SOLD))
     await shop_session.flush()
@@ -458,6 +461,197 @@ async def test_color_photos(shop_session):
     assert int(left or 0) == 0
     listed = await admin.models(category.id)
     assert listed[0].colors_with_photo == 0
+
+
+async def test_add_photo_stops_at_ten(shop_session):
+    """Десять снимков идут по порядку добавления. Одиннадцатый не пишется."""
+    category = await _category(shop_session, "Шлемы")
+    brand = Brand(name="Bauer")
+    shop_session.add(brand)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Flylite")
+    shop_session.add(model)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    file_ids = [f"AgAC_{index}" for index in range(10)]
+
+    for index, file_id in enumerate(file_ids, start=1):
+        assert await admin.add_photo(model.id, 0, file_id) == index
+
+    assert await admin.photos(model.id) == file_ids
+    assert await admin.add_photo(model.id, 0, "AgAC_extra") == 10
+    assert await admin.photos(model.id) == file_ids
+    positions = (
+        await shop_session.scalars(
+            select(ModelPhoto.position)
+            .where(ModelPhoto.model_id == model.id, ModelPhoto.value_id.is_(None))
+            .order_by(ModelPhoto.position, ModelPhoto.id)
+        )
+    ).all()
+    assert list(positions) == list(range(10))
+    mirror = await shop_session.scalar(
+        select(ProductModel.photo_file_id).where(ProductModel.id == model.id)
+    )
+    assert mirror == "AgAC_0"
+    stored = await shop_session.scalar(
+        select(func.count()).select_from(ModelPhoto).where(ModelPhoto.model_id == model.id)
+    )
+    assert int(stored or 0) == 10
+
+
+async def test_clear_photos_keeps_other_slot(shop_session):
+    """Очистка цвета не трогает общие фото, очистка общих не трогает цвет."""
+    category = await _category(shop_session, "Перчатки")
+    brand = Brand(name="Bauer")
+    shop_session.add(brand)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Tacks")
+    shop_session.add(model)
+    await shop_session.flush()
+    color_attr = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert color_attr is not None
+    black = AttributeValue(attribute_id=color_attr.id, value="чёрный")
+    shop_session.add(black)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    assert await admin.add_photo(model.id, 0, "general-1") == 1
+    assert await admin.add_photo(model.id, 0, "general-2") == 2
+    assert await admin.add_photo(model.id, black.id, "black-1") == 1
+
+    await admin.clear_photos(model.id, black.id)
+
+    assert await admin.photos(model.id) == ["general-1", "general-2"]
+    assert await admin.photos(model.id, black.id) == []
+    mirror = await shop_session.scalar(
+        select(ProductModel.photo_file_id).where(ProductModel.id == model.id)
+    )
+    assert mirror == "general-1"
+    color_left = await shop_session.scalar(
+        select(func.count())
+        .select_from(ModelColorPhoto)
+        .where(ModelColorPhoto.model_id == model.id)
+    )
+    assert int(color_left or 0) == 0
+
+    assert await admin.add_photo(model.id, black.id, "black-2") == 1
+    await admin.clear_photos(model.id)
+
+    assert await admin.photos(model.id) == []
+    assert await admin.photos(model.id, black.id) == ["black-2"]
+    mirror = await shop_session.scalar(
+        select(ProductModel.photo_file_id).where(ProductModel.id == model.id)
+    )
+    assert mirror is None
+    color_file = await shop_session.scalar(
+        select(ModelColorPhoto.file_id).where(ModelColorPhoto.model_id == model.id)
+    )
+    assert color_file == "black-2"
+
+
+async def test_photo_flags_follow_model_photos(shop_session):
+    """has_photo, colors_with_photo и models_with_photo считаются по model_photos."""
+    category = await _category(shop_session, "Налокотники")
+    brand = Brand(name="Bauer")
+    shop_session.add(brand)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Tacks")
+    model.photo_file_id = "stale-model"
+    shop_session.add(model)
+    await shop_session.flush()
+    color_attr = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert color_attr is not None
+    black = AttributeValue(attribute_id=color_attr.id, value="чёрный")
+    shop_session.add(black)
+    await shop_session.flush()
+    variant = Variant(model_id=model.id, signature="black")
+    shop_session.add(variant)
+    await shop_session.flush()
+    shop_session.add(
+        VariantValue(
+            variant_id=variant.id,
+            attribute_id=color_attr.id,
+            value_id=black.id,
+        )
+    )
+    shop_session.add(
+        ModelColorPhoto(model_id=model.id, value_id=black.id, file_id="stale-color")
+    )
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    listed = (await admin.models(category.id))[0]
+    assert listed.has_photo is False
+    assert listed.colors_total == 1
+    assert listed.colors_with_photo == 0
+    assert await admin.colors(model.id) == [
+        ColorView(value_id=black.id, value="чёрный", has_photo=False),
+    ]
+    card = await admin.category_card(category.id)
+    assert card is not None
+    assert card.models_with_photo == 0
+
+    shop_session.add_all(
+        [
+            ModelPhoto(model_id=model.id, value_id=None, file_id="general", position=0),
+            ModelPhoto(model_id=model.id, value_id=black.id, file_id="black", position=0),
+        ]
+    )
+    await shop_session.flush()
+
+    listed = (await admin.models(category.id))[0]
+    assert listed.has_photo is True
+    assert listed.colors_with_photo == 1
+    assert await admin.colors(model.id) == [
+        ColorView(value_id=black.id, value="чёрный", has_photo=True),
+    ]
+    card = await admin.category_card(category.id)
+    assert card is not None
+    assert card.models_with_photo == 1
+
+
+async def test_delete_category_removes_model_photos(shop_session):
+    """Удаление категории снимает строки model_photos общего фото и цвета."""
+    category = await _category(shop_session, "Нагрудники")
+    _brand, model, _variant, _batch, value_id = await _linked(shop_session, category)
+    admin = CatalogAdmin(shop_session)
+    await admin.add_photo(model.id, 0, "general")
+    await admin.add_photo(model.id, value_id, "color")
+    general_id = await shop_session.scalar(
+        select(ModelPhoto.id).where(
+            ModelPhoto.model_id == model.id,
+            ModelPhoto.value_id.is_(None),
+        )
+    )
+    color_id = await shop_session.scalar(
+        select(ModelPhoto.id).where(
+            ModelPhoto.model_id == model.id,
+            ModelPhoto.value_id == value_id,
+        )
+    )
+    color_mirror = await shop_session.scalar(
+        select(ModelColorPhoto.id).where(ModelColorPhoto.model_id == model.id)
+    )
+    assert general_id is not None
+    assert color_id is not None
+    assert color_mirror is not None
+    category_id = category.id
+
+    await admin.delete_category(category_id)
+
+    assert not await _present(shop_session, ModelPhoto, general_id)
+    assert not await _present(shop_session, ModelPhoto, color_id)
+    assert not await _present(shop_session, ModelColorPhoto, color_mirror)
+    assert not await _present(shop_session, Category, category_id)
+    assert not await _present(shop_session, ProductModel, model.id)
 
 
 async def test_reset_stock(shop_session):
