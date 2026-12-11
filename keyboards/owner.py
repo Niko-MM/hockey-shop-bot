@@ -2,15 +2,16 @@
 
 action:
 menu — «« Кабинет» и «Отмена» импорта;
-admins, import, categories, photos — пункты кабинета (подпись строки шлёт тот же action);
+admins, import, categories, photos — пункты кабинета;
 adm_del (item_id = telegram_id), adm_add — админы;
 sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
+cat (item_id = id категории) — карточка категории;
 cat_hide, cat_show — видимость категории;
 cat_del — спросить удаление, cat_ok — удалить (item_id = id категории);
 photos с item_id — модели этой категории;
-photo (item_id = id модели) — снимок модели;
-photo_new — ждать новый снимок, photo_clear — убрать снимок.
+photo (item_id = id модели; extra = value_id цвета, 0 — общее фото) — снимок;
+photo_new — ждать новый снимок, photo_clear — убрать снимок (extra = value_id, 0 — общее).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from keyboards.callbacks import OwnerCB
+from repositories.catalog_admin import CategoryCard, CategoryView, ColorView, ModelView
 
 _BACK = "« Кабинет"
 _BUTTON_LIMIT = 64
@@ -31,6 +33,7 @@ _SHEETS = (
     ("gear", "Форма"),
     ("accessories", "Аксессуары"),
 )
+_SECTION_ORDER = {key: index for index, (key, _title) in enumerate(_SHEETS)}
 
 
 def _clip(text: str) -> str:
@@ -96,44 +99,66 @@ def import_confirm_keyboard() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def categories_keyboard(rows: Sequence[tuple[int, str, bool]]) -> InlineKeyboardMarkup:
-    """Строка — (category_id, имя, скрыта). Видимая: «видна» и «Скрыть», скрытая: «скрыта» и «Показать»."""
+def _category_label(row: CategoryView) -> str:
+    if row.is_hidden:
+        return f"⚪️ {row.name} · скрыта"
+    if row.free_count > 0:
+        return f"🟢 {row.name} · {row.free_count} шт"
+    return f"⚫️ {row.name} · пусто"
+
+
+def categories_keyboard(rows: Sequence[CategoryView]) -> InlineKeyboardMarkup:
+    """Одна кнопка на категорию, действие cat. Скрытая — ⚪️, с остатком — 🟢, пустая — ⚫️."""
     builder = InlineKeyboardBuilder()
-    for category_id, name, hidden in rows:
-        mark = "скрыта" if hidden else "видна"
+    ordered = sorted(rows, key=lambda row: _SECTION_ORDER.get(row.section, len(_SECTION_ORDER)))
+    for row in ordered:
         builder.button(
-            text=_clip(f"{name} · {mark}"),
-            callback_data=OwnerCB(action="categories", item_id=category_id).pack(),
-        )
-        if hidden:
-            builder.button(
-                text="Показать",
-                callback_data=OwnerCB(action="cat_show", item_id=category_id).pack(),
-            )
-        else:
-            builder.button(
-                text="Скрыть",
-                callback_data=OwnerCB(action="cat_hide", item_id=category_id).pack(),
-            )
-        builder.button(
-            text="Удалить",
-            callback_data=OwnerCB(action="cat_del", item_id=category_id).pack(),
+            text=_clip(_category_label(row)),
+            callback_data=OwnerCB(action="cat", item_id=row.id).pack(),
         )
     _back(builder)
-    builder.adjust(*([1, 2] * len(rows)), 1)
+    builder.adjust(1)
     return builder.as_markup()
 
 
-def photo_models_keyboard(rows: Sequence[tuple[int, str, bool]]) -> InlineKeyboardMarkup:
-    """Строка — (model_id, подпись, есть фото). ✓ только у моделей с уже привязанным фото."""
+def category_card_keyboard(card: CategoryCard) -> InlineKeyboardMarkup:
+    """Видимость, фото моделей и удаление, если категорию можно стереть."""
     builder = InlineKeyboardBuilder()
-    for model_id, label, has_photo in rows:
-        title = f"✓ {label}" if has_photo else label
+    if card.is_hidden:
         builder.button(
-            text=_clip(title),
-            callback_data=OwnerCB(action="photo", item_id=model_id).pack(),
+            text="Показать покупателям",
+            callback_data=OwnerCB(action="cat_show", item_id=card.id).pack(),
         )
-    _back(builder)
+    else:
+        builder.button(
+            text="Скрыть от покупателей",
+            callback_data=OwnerCB(action="cat_hide", item_id=card.id).pack(),
+        )
+    builder.button(
+        text="Фото моделей",
+        callback_data=OwnerCB(action="photos", item_id=card.id).pack(),
+    )
+    if card.can_delete:
+        builder.button(
+            text="Удалить",
+            callback_data=OwnerCB(action="cat_del", item_id=card.id).pack(),
+        )
+    builder.button(text="« Категории", callback_data=OwnerCB(action="categories").pack())
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def category_delete_keyboard(category_id: int) -> InlineKeyboardMarkup:
+    """«Да, удалить навсегда» удаляет, «Отмена» возвращает на карточку."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Да, удалить навсегда",
+        callback_data=OwnerCB(action="cat_ok", item_id=category_id).pack(),
+    )
+    builder.button(
+        text="Отмена",
+        callback_data=OwnerCB(action="cat", item_id=category_id).pack(),
+    )
     builder.adjust(1)
     return builder.as_markup()
 
@@ -151,28 +176,84 @@ def photo_categories_keyboard(rows: Sequence[tuple[int, str]]) -> InlineKeyboard
     return builder.as_markup()
 
 
-def category_delete_keyboard(category_id: int) -> InlineKeyboardMarkup:
-    """«Удалить» подтверждает, «Отмена» возвращает к списку категорий."""
+def _photo_mark(has_photo: bool, done: int, total: int) -> str:
+    """✓ — все фото на месте. «2/3» — цвета сняты частично. Общее фото без цветов — тоже ✓."""
+    if total > 0 and 0 < done < total:
+        return f"{done}/{total} "
+    if (total > 0 and done >= total) or has_photo:
+        return "✓ "
+    return ""
+
+
+def _model_button(row: ModelView | tuple[int, str, bool]) -> tuple[int, str]:
+    if isinstance(row, tuple):
+        model_id, label, has_photo = row
+        return int(model_id), f"{_photo_mark(bool(has_photo), 0, 0)}{label}"
+    label = f"{row.brand_name} {row.name}"
+    mark = _photo_mark(row.has_photo, row.colors_with_photo, row.colors_total)
+    return row.id, f"{mark}{label}"
+
+
+def photo_models_keyboard(
+    rows: Sequence[ModelView | tuple[int, str, bool]],
+) -> InlineKeyboardMarkup:
+    """✓ — всё с фото, «2/3» — часть цветов. Кортеж (id, подпись, есть фото) — как общее фото."""
     builder = InlineKeyboardBuilder()
-    builder.button(
-        text="Удалить",
-        callback_data=OwnerCB(action="cat_ok", item_id=category_id).pack(),
-    )
-    builder.button(text="Отмена", callback_data=OwnerCB(action="categories").pack())
-    builder.adjust(2)
+    for row in rows:
+        model_id, label = _model_button(row)
+        builder.button(
+            text=_clip(label),
+            callback_data=OwnerCB(action="photo", item_id=model_id).pack(),
+        )
+    _back(builder)
+    builder.adjust(1)
     return builder.as_markup()
 
 
-def photo_actions_keyboard(model_id: int, category_id: int) -> InlineKeyboardMarkup:
-    """«Заменить» ждёт новый снимок, «Убрать» снимает текущий."""
+def photo_colors_keyboard(
+    model_id: int,
+    colors: Sequence[ColorView],
+    category_id: int,
+) -> InlineKeyboardMarkup:
+    """Общее фото и цвета. ✓ — у цвета есть снимок. value_id цвета лежит в extra, 0 — общее."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Общее фото модели",
+        callback_data=OwnerCB(action="photo", item_id=model_id, extra="0").pack(),
+    )
+    for color in colors:
+        title = f"✓ {color.value}" if color.has_photo else color.value
+        builder.button(
+            text=_clip(title),
+            callback_data=OwnerCB(
+                action="photo",
+                item_id=model_id,
+                extra=str(color.value_id),
+            ).pack(),
+        )
+    builder.button(
+        text="« Модели",
+        callback_data=OwnerCB(action="photos", item_id=category_id).pack(),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def photo_actions_keyboard(
+    model_id: int,
+    category_id: int,
+    value_id: int = 0,
+) -> InlineKeyboardMarkup:
+    """«Заменить» ждёт новый снимок, «Убрать» снимает текущий. value_id цвета — в extra."""
+    extra = str(value_id)
     builder = InlineKeyboardBuilder()
     builder.button(
         text="Заменить",
-        callback_data=OwnerCB(action="photo_new", item_id=model_id).pack(),
+        callback_data=OwnerCB(action="photo_new", item_id=model_id, extra=extra).pack(),
     )
     builder.button(
         text="Убрать",
-        callback_data=OwnerCB(action="photo_clear", item_id=model_id).pack(),
+        callback_data=OwnerCB(action="photo_clear", item_id=model_id, extra=extra).pack(),
     )
     builder.button(
         text="« Модели",
