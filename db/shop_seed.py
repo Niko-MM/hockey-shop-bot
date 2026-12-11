@@ -1,33 +1,55 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Category, CategoryAttribute
 
-# Имя категории и поля, которые делят остаток. Значения полей владелец заведёт сам.
-CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Клюшки", ("Хват", "Цвет", "Флекс", "Загиб")),
-    ("Перчатки", ("Размер", "Цвет")),
-    ("Трусы", ("Размер",)),
-    ("Термо", ("Размер",)),
-    ("Коньки", ("Размер",)),
-    ("Налокотники", ("Размер",)),
-    ("Шлемы", ("Размер",)),
-    ("Щитки", ("Размер",)),
-    ("Нагрудники", ("Размер",)),
-    ("Аксессуары", ()),
+_STICK_FIELDS = ("Хват", "Загиб", "Флекс", "Цвет")
+
+# Имя, раздел и поля, которые делят остаток. Значения полей владелец заведёт сам.
+CATEGORIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("Клюшки", "sticks", _STICK_FIELDS),
+    ("Вратарские клюшки", "sticks", _STICK_FIELDS),
+    ("Перчатки", "gear", ("Размер", "Цвет")),
+    ("Трусы", "gear", ("Размер",)),
+    ("Термо", "gear", ("Размер",)),
+    ("Коньки", "gear", ("Размер",)),
+    ("Налокотники", "gear", ("Размер",)),
+    ("Шлемы", "gear", ("Размер",)),
+    ("Щитки", "gear", ("Размер",)),
+    ("Нагрудники", "gear", ("Размер",)),
+    ("Аксессуары", "accessories", ()),
 )
+
+SYSTEM_CATEGORIES = ("Клюшки", "Вратарские клюшки", "Аксессуары")
 
 
 async def seed_shop_categories(session: AsyncSession) -> None:
-    """Кладёт десять категорий и их поля, если их ещё нет.
+    """Системные категории создаёт, если их нет. Остальные — только в пустую таблицу.
 
-    Порядок кнопок и скрытие уже существующих категорий не меняет.
-    Размеры и флексы не придумывает.
+    Скрытие и раздел уже существующих категорий не меняет.
+    «Вратарские клюшки» при создании скрыты.
     """
-    for position, (name, attributes) in enumerate(CATEGORIES):
+    total = int(await session.scalar(select(func.count()).select_from(Category)) or 0)
+    rows = CATEGORIES if total == 0 else tuple(
+        row for row in CATEGORIES if row[0] in SYSTEM_CATEGORIES
+    )
+    next_position = 0
+    if total:
+        max_position = await session.scalar(select(func.max(Category.position)))
+        next_position = 0 if max_position is None else int(max_position) + 1
+
+    for index, (name, section, attributes) in enumerate(rows):
         category = await session.scalar(select(Category).where(Category.name == name))
         if category is None:
-            category = Category(name=name, position=position)
+            position = index if total == 0 else next_position
+            if total:
+                next_position += 1
+            category = Category(
+                name=name,
+                position=position,
+                section=section,
+                is_hidden=name == "Вратарские клюшки",
+            )
             session.add(category)
             await session.flush()
 

@@ -1,0 +1,86 @@
+"""Сид: разделы, системные категории, вратарские."""
+
+import pytest
+from sqlalchemy import select
+
+from db.shop_models import Category, CategoryAttribute
+from db.shop_seed import seed_shop_categories
+
+pytestmark = pytest.mark.asyncio
+
+_STICK_FIELDS = ["Хват", "Загиб", "Флекс", "Цвет"]
+
+
+async def _category(session, name: str) -> Category:
+    category = await session.scalar(select(Category).where(Category.name == name))
+    assert category is not None
+    return category
+
+
+async def _fields(session, category_id: int) -> list[str]:
+    rows = await session.scalars(
+        select(CategoryAttribute.name)
+        .where(CategoryAttribute.category_id == category_id)
+        .order_by(CategoryAttribute.position, CategoryAttribute.id)
+    )
+    return list(rows)
+
+
+async def test_fresh_seed_sets_sections_and_hides_goalie(shop_session):
+    """Чистая база: клюшки в своём разделе, вратарские скрыты."""
+    sticks = await _category(shop_session, "Клюшки")
+    goalie = await _category(shop_session, "Вратарские клюшки")
+    accessories = await _category(shop_session, "Аксессуары")
+
+    assert sticks.section == "sticks"
+    assert sticks.is_hidden is False
+    assert goalie.section == "sticks"
+    assert goalie.is_hidden is True
+    assert accessories.section == "accessories"
+    assert await _fields(shop_session, sticks.id) == _STICK_FIELDS
+    assert await _fields(shop_session, goalie.id) == _STICK_FIELDS
+
+
+async def test_deleted_non_system_category_is_not_restored(shop_session):
+    """Удалили «Нагрудники» — повторный сид их не возвращает."""
+    chest = await _category(shop_session, "Нагрудники")
+    attributes = (
+        await shop_session.scalars(
+            select(CategoryAttribute).where(CategoryAttribute.category_id == chest.id)
+        )
+    ).all()
+    for attribute in attributes:
+        await shop_session.delete(attribute)
+    await shop_session.delete(chest)
+    await shop_session.flush()
+
+    await seed_shop_categories(shop_session)
+
+    assert await shop_session.scalar(select(Category).where(Category.name == "Нагрудники")) is None
+
+
+async def test_missing_system_category_is_created(shop_session):
+    """Системную категорию сид создаёт и в непустой таблице."""
+    accessories = await _category(shop_session, "Аксессуары")
+    await shop_session.delete(accessories)
+    await shop_session.flush()
+
+    await seed_shop_categories(shop_session)
+
+    restored = await _category(shop_session, "Аксессуары")
+    assert restored.section == "accessories"
+    assert restored.is_hidden is False
+
+
+async def test_shown_goalie_stays_visible(shop_session):
+    """Показанную владельцем вратарскую повторный сид не прячет и раздел не трогает."""
+    goalie = await _category(shop_session, "Вратарские клюшки")
+    goalie.is_hidden = False
+    goalie.section = "gear"
+    await shop_session.flush()
+
+    await seed_shop_categories(shop_session)
+    await shop_session.refresh(goalie)
+
+    assert goalie.is_hidden is False
+    assert goalie.section == "gear"

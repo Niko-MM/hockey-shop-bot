@@ -212,7 +212,7 @@ async def test_ensure_category_creates_gear_category_with_attributes(shop_sessio
     assert saved is not None
     assert saved.id == created.id
     assert saved.section == "gear"
-    assert saved.position == 10
+    assert saved.position == 11
     attributes = (
         await shop_session.scalars(
             select(CategoryAttribute)
@@ -221,4 +221,4 @@ async def test_ensure_category_creates_gear_category_with_attributes(shop_sessio
         )
     ).all()
     assert [(item.name, item.position) for item in attributes] == [("Размер", 0), ("Цвет", 1)]
-    assert await shop_session.scalar(select(func.count()).select_from(Category)) == 11
+    assert await shop_session.scalar(select(func.count()).select_from(Category)) == 12

@@ -24,7 +24,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest_asyncio.fixture(loop_scope="function")
 async def shop_session():
-    """Пустая витрина в памяти: таблицы, десять категорий, внешние ключи включены."""
+    """Пустая витрина в памяти: таблицы, одиннадцать категорий, внешние ключи включены."""
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         # Иначе каждое соединение — своя пустая память, и сессия не видит таблицы.

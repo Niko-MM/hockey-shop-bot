@@ -24,7 +24,7 @@ pytestmark = pytest.mark.asyncio
 _TRACKED = (Brand, ProductModel, Variant, ShopBatch, AttributeValue)
 
 FLY = "Bauer Flylite, Хват левый, Цвет белый, Флекс 70, Загиб P92"
-JET = "CCM Jetspeed, Хват правый, Цвет чёрный, Флекс 85, Загиб P28"
+JET = "CCM Jetspeed, Хват правый, Загиб P28, Флекс 85, Цвет чёрный"
 WAR = "Warrior Alpha, Хват правый, Цвет чёрный, Флекс 75, Загиб P28"
 
 SHEET = """\

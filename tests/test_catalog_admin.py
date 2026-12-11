@@ -219,7 +219,7 @@ async def test_set_hidden_keeps_products(shop_session):
         select(ShopBatch.remaining_quantity).where(ShopBatch.id == batch.id)
     )
     assert remaining == 5
-    assert len(await admin.categories()) == 10
+    assert len(await admin.categories()) == 11
 
     await admin.set_hidden(category.id, False)
 
