@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 
 from db.shop_models import (
     AttributeValue,
@@ -11,10 +11,13 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
+    OrderNumber,
     ProductModel,
     ShopBatch,
     ShopCity,
     ShopReservation,
+    UsedStick,
+    UsedStickStatus,
     Variant,
     VariantValue,
 )
@@ -114,6 +117,21 @@ async def _stored(session) -> list[ShopReservation]:
     return list((await session.scalars(select(ShopReservation).order_by(ShopReservation.id))).all())
 
 
+async def _counter_after_used(session) -> int:
+    """Сдвигает счётчик на max id б/у, как после миграции. Возвращает этот max."""
+    topped = await session.scalar(select(func.max(UsedStick.id)))
+    assert topped is not None
+    await session.execute(
+        text(
+            "INSERT INTO sqlite_sequence (name, seq) "
+            "SELECT 'order_numbers', COALESCE((SELECT MAX(id) FROM used_sticks), 0) "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM sqlite_sequence WHERE name = 'order_numbers')"
+        )
+    )
+    return int(topped)
+
+
 async def test_customer_for_finds_or_creates(shop_session):
     """Новый telegram_id создаёт покупателя, повторный визит обновляет имя и ник."""
     service = ReservationService(shop_session)
@@ -211,8 +229,20 @@ async def test_gear_helmet_reservation_holds_last_piece(shop_session):
 async def test_reserve_splits_stick_qty_across_batches(shop_session):
     """Три клюшки — две брони waiting: сначала дешёвая партия, потом следующая, со своей ценой.
 
-    У обеих броней заказа один order_no — id первой.
+    У обеих броней один order_no из счётчика. Он выше id б/у клюшки:
+    счётчик уже сдвинут, как после миграции.
     """
+    shop_session.add(
+        UsedStick(
+            kind="player",
+            grip="left",
+            price=Decimal("2500.00"),
+            description="старая",
+            status=UsedStickStatus.AVAILABLE,
+        )
+    )
+    await shop_session.flush()
+    max_used = await _counter_after_used(shop_session)
     category, city, brand = await _place(shop_session, "Клюшки", "sticks", "CCM")
     _model, batches, links = await _sell(
         shop_session,
@@ -243,10 +273,14 @@ async def test_reserve_splits_stick_qty_across_batches(shop_session):
         (batches[0].id, 1, 10000, "waiting"),
         (batches[1].id, 2, 12000, "waiting"),
     ]
-    assert created[0].order_no == created[1].order_no == created[0].id
+    assert created[0].order_no == created[1].order_no
+    assert created[0].order_no > max_used
+    number = await shop_session.get(OrderNumber, created[0].order_no)
+    assert number is not None
+    assert number.kind == "shop"
     stored = await _stored(shop_session)
     assert [row.id for row in stored] == [row.id for row in created]
-    assert [row.order_no for row in stored] == [created[0].id, created[0].id]
+    assert [row.order_no for row in stored] == [created[0].order_no, created[0].order_no]
 
 
 async def test_accessories_reservation_uses_same_path(shop_session):
@@ -283,7 +317,10 @@ async def test_accessories_reservation_uses_same_path(shop_session):
 
 
 async def test_stale_stock_does_not_take_the_last_piece(shop_session, monkeypatch):
-    """Устаревший остаток: снимок до чужой брони последней штуки не создаёт вторую waiting."""
+    """Устаревший остаток: снимок до чужой брони последней штуки не создаёт вторую waiting.
+
+    Номер заказа при этом не выделяется: строк в order_numbers не прибавляется.
+    """
     category, city, brand = await _place(shop_session, "Шлемы", "gear", "Bauer")
     model, batches, links = await _sell(
         shop_session,
@@ -329,6 +366,7 @@ async def test_stale_stock_does_not_take_the_last_piece(shop_session, monkeypatc
     service = ReservationService(shop_session)
     customer = await service.customer_for(_User(42, "Максим", "max"))
     assert customer is not None
+    numbers_before = len(list((await shop_session.scalars(select(OrderNumber))).all()))
     created = await service.reserve(
         Selection(
             section="gear",
@@ -341,6 +379,8 @@ async def test_stale_stock_does_not_take_the_last_piece(shop_session, monkeypatc
         customer,
     )
     assert created == []
+    numbers_after = len(list((await shop_session.scalars(select(OrderNumber))).all()))
+    assert numbers_after == numbers_before
     stored = await _stored(shop_session)
     assert len(stored) == 1
     assert stored[0].status == "waiting"

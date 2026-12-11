@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.shop_models import Customer, ReservationStatus, ShopBatch, ShopReservation
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem, StockLoader
+from services.order_code import allocate
 
 
 class ReservationService:
@@ -60,8 +61,9 @@ class ReservationService:
         Штук меньше, чем просит выбор — пустой список, строки не создаются.
         Хватает — по партии одна бронь waiting со своей unit_price, в порядке партий.
         После записи остаток перечитывается: remaining минус сумма waiting.
-        Если по партии ушли в минус — новые строки удаляются, возвращается пустой список.
-        Иначе у всех броней заказа order_no равен id первой.
+        Если по партии ушли в минус — новые строки удаляются, номер не выделяется,
+        возвращается пустой список.
+        Иначе все брони заказа получают один order_no из счётчика (kind shop).
         Вызывающий коммитит сразу, до Telegram.
         """
         if selection.qty <= 0:
@@ -80,9 +82,9 @@ class ReservationService:
                 await self.session.delete(row)
             await self.session.flush()
             return []
-        first_id = created[0].id
+        order_no = await allocate(self.session, "shop")
         for row in created:
-            row.order_no = first_id
+            row.order_no = order_no
         return created
 
 
