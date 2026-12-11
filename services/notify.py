@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import InlineKeyboardMarkup, InputMediaPhoto
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +47,7 @@ class StaffNotifier:
         """Шлёт текст, одно фото или альбом каждому из recipients.
 
         Админ без /start отвечает TelegramForbiddenError — его пропускаем.
+        TelegramBadRequest на фото или альбоме — тому же получателю уходит текст.
         Возвращает только доставленное: (chat_id, message_id, kind).
         kind — text, photo или album. У альбома с кнопками в списке сообщение с кнопками.
         """
@@ -68,23 +69,37 @@ class StaffNotifier:
         file_ids: list[str],
     ) -> tuple[int, str]:
         if len(file_ids) > 1:
-            caption = text[:_CAPTION_LIMIT]
-            media = [
-                InputMediaPhoto(media=file_id, caption=caption if index == 0 else None)
-                for index, file_id in enumerate(file_ids)
-            ]
-            album = await self._bot.send_media_group(chat_id, media)
+            try:
+                caption = text[:_CAPTION_LIMIT]
+                media = [
+                    InputMediaPhoto(media=file_id, caption=caption if index == 0 else None)
+                    for index, file_id in enumerate(file_ids)
+                ]
+                album = await self._bot.send_media_group(chat_id, media)
+            except TelegramBadRequest:
+                return await self._send_text(chat_id, text, markup)
             if markup is None:
                 return album[0].message_id, "album"
             sent = await self._bot.send_message(chat_id, _ALBUM_BUTTONS, reply_markup=markup)
             return sent.message_id, "text"
         if len(file_ids) == 1:
-            sent = await self._bot.send_photo(
-                chat_id,
-                file_ids[0],
-                caption=text[:_CAPTION_LIMIT],
-                reply_markup=markup,
-            )
+            try:
+                sent = await self._bot.send_photo(
+                    chat_id,
+                    file_ids[0],
+                    caption=text[:_CAPTION_LIMIT],
+                    reply_markup=markup,
+                )
+            except TelegramBadRequest:
+                return await self._send_text(chat_id, text, markup)
             return sent.message_id, "photo"
+        return await self._send_text(chat_id, text, markup)
+
+    async def _send_text(
+        self,
+        chat_id: int,
+        text: str,
+        markup: InlineKeyboardMarkup | None,
+    ) -> tuple[int, str]:
         sent = await self._bot.send_message(chat_id, text, reply_markup=markup)
         return sent.message_id, "text"

@@ -1,5 +1,5 @@
 import pytest
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.methods import SendMessage
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -21,8 +21,9 @@ class _Message:
 class _Bot:
     """Бот без сети: запоминает вызовы и может отказать одному чату."""
 
-    def __init__(self, blocked: set[int] | None = None) -> None:
+    def __init__(self, blocked: set[int] | None = None, *, bad_photo: bool = False) -> None:
         self.blocked = blocked or set()
+        self.bad_photo = bad_photo
         self.calls: list[tuple[object, ...]] = []
         self._next_id = 100
 
@@ -38,6 +39,14 @@ class _Bot:
             message="Forbidden: bot can't initiate conversation with a user",
         )
 
+    def _reject_bad_photo(self, chat_id: int) -> None:
+        if not self.bad_photo:
+            return
+        raise TelegramBadRequest(
+            method=SendMessage(chat_id=chat_id, text="фото"),
+            message="Bad Request: wrong file identifier specified",
+        )
+
     async def send_message(self, chat_id: int, text: str, reply_markup=None) -> _Message:
         self.calls.append(("message", chat_id, text, reply_markup))
         self._reject_if_blocked(chat_id, text)
@@ -45,11 +54,13 @@ class _Bot:
 
     async def send_photo(self, chat_id: int, photo: str, caption: str | None = None, reply_markup=None) -> _Message:
         self.calls.append(("photo", chat_id, photo, caption, reply_markup))
+        self._reject_bad_photo(chat_id)
         self._reject_if_blocked(chat_id, caption or "фото")
         return self._next_message()
 
     async def send_media_group(self, chat_id: int, media) -> list[_Message]:
         self.calls.append(("album", chat_id, media))
+        self._reject_bad_photo(chat_id)
         self._reject_if_blocked(chat_id, "альбом")
         return [self._next_message() for _ in media]
 
@@ -101,3 +112,27 @@ async def test_send_album_puts_buttons_on_the_next_message(shop_session, monkeyp
     assert media[0].caption == "Карточка"
     assert media[1].caption is None
     assert bot.calls[1] == ("message", OWNER_ID, "Продажа или отмена.", markup)
+
+
+async def test_send_bad_photo_falls_back_to_text(shop_session, monkeypatch):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID])
+    bot = _Bot(bad_photo=True)
+    markup = _buttons()
+
+    delivered = await StaffNotifier(bot, shop_session).send("Карточка", markup, ["broken-file"])
+
+    assert delivered == [(OWNER_ID, 101, "text")]
+    assert bot.calls[0][0] == "photo"
+    assert bot.calls[1] == ("message", OWNER_ID, "Карточка", markup)
+
+
+async def test_send_bad_album_falls_back_to_text(shop_session, monkeypatch):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID])
+    bot = _Bot(bad_photo=True)
+    markup = _buttons()
+
+    delivered = await StaffNotifier(bot, shop_session).send("Карточка", markup, ["a", "b"])
+
+    assert delivered == [(OWNER_ID, 101, "text")]
+    assert bot.calls[0][0] == "album"
+    assert bot.calls[1] == ("message", OWNER_ID, "Карточка", markup)
