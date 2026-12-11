@@ -1,6 +1,6 @@
 """Разделы витрины: порядок вопросов и сколько штук можно взять за раз.
 
-Поля «Формы» приходят из CategoryAttribute по position, их список не зашит.
+Поля «Формы» и «Аксессуаров» приходят из CategoryAttribute по position, их список не зашит.
 У клюшек сначала категория, поля фиксированы: хват, загиб, флекс, цвет.
 """
 
@@ -63,20 +63,27 @@ def gear_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
     return _spec("gear", steps, max_qty=1)
 
 
-def accessories_spec() -> SectionSpec:
-    """Аксессуары: фирма, модель, количество по остатку. Полей у листа нет."""
-    steps: list[Step] = [BrandStep(), ModelStep(), QtyStep(None)]
-    return _spec("accessories", steps, max_qty=None)
+def accessories_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
+    """Аксессуары: категория, фирма, модель, поля этой категории по position, количество до 5."""
+    ordered = sorted(attributes, key=lambda attr: (attr.position, attr.id))
+    steps: list[Step] = [
+        CategoryStep(),
+        BrandStep(),
+        ModelStep(),
+        *[AttributeStep(attr.id, attr.name) for attr in ordered],
+        QtyStep(5),
+    ]
+    return _spec("accessories", steps, max_qty=5)
 
 
 def section_spec(section: str, attributes: Sequence[CategoryField] = ()) -> SectionSpec:
-    """Собирает раздел. Для формы и клюшек attributes — поля выбранной категории."""
+    """Собирает раздел. Для формы, аксессуаров и клюшек attributes — поля выбранной категории."""
     if section == "sticks":
         return sticks_spec(attributes)
     if section == "gear":
         return gear_spec(attributes)
     if section == "accessories":
-        return accessories_spec()
+        return accessories_spec(attributes)
     raise ValueError(f"Неизвестный раздел: {section}")
 
 
