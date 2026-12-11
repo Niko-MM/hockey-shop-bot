@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.shop_models import ReservationNotice, ReservationStatus, ShopReservation
+from db.shop_models import ReservationStatus, ShopReservation
 from keyboards.callbacks import ShopCB
 from keyboards.menu import BTN_ORDERS
 from keyboards.shop import reservation_admin_keyboard
@@ -27,8 +27,6 @@ router.callback_query.filter(_is_staff)
 
 _ORDERS_LIMIT = 50
 _BUTTON_LIMIT = 64
-# reservation_notices.body — String(1024), как подпись карточки у админа.
-_NOTICE_BODY_LIMIT = 1024
 
 
 def _age(created_at: datetime) -> str:
@@ -100,27 +98,6 @@ def _card_text(reservation: ShopReservation, view: OrderView | None) -> str:
     return "\n".join(lines)
 
 
-def _remember_card(
-    session: AsyncSession,
-    reservation_id: int,
-    message: Message,
-    body: str,
-) -> None:
-    """Это сообщение закроет NoticeUpdater: отметка в тексте и без кнопок."""
-    if message.chat is None:
-        return
-    session.add(
-        ReservationNotice(
-            reservation_id=reservation_id,
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            with_buttons=True,
-            body=body[:_NOTICE_BODY_LIMIT],
-            kind="text",
-        )
-    )
-
-
 async def _show_text(
     message: Message,
     text: str,
@@ -133,6 +110,22 @@ async def _show_text(
             return message
         return await message.answer(text, reply_markup=markup)
     return edited if isinstance(edited, Message) else message
+
+
+async def _stamp_pressed(message: Message | None, stamp: str) -> None:
+    """Отметка на нажатой карточке. Повтор той же правки из NoticeUpdater — не ошибка."""
+    if not isinstance(message, Message):
+        return
+    photo = bool(message.photo)
+    current_text = (message.caption if photo else message.text) or ""
+    text = f"{current_text}\n\n{stamp}"
+    try:
+        if photo:
+            await message.edit_caption(caption=text, reply_markup=None)
+        else:
+            await message.edit_text(text, reply_markup=None)
+    except TelegramBadRequest:
+        return
 
 
 @router.message(F.text == BTN_ORDERS)
@@ -178,17 +171,14 @@ async def open_reservation(
     card = _card_text(reservation, view)
     markup = reservation_admin_keyboard(reservation.id, back=True)
     if isinstance(message, Message):
-        shown = await _show_text(message, card, markup)
-    elif callback.from_user is not None:
-        shown = await callback.bot.send_message(
+        await _show_text(message, card, markup)
+        return
+    if callback.from_user is not None:
+        await callback.bot.send_message(
             callback.from_user.id,
             card,
             reply_markup=markup,
         )
-    else:
-        return
-    _remember_card(session, reservation.id, shown, card)
-    await session.commit()
 
 
 @router.callback_query(ShopCB.filter(F.action.in_({"sale", "cancel"})))
@@ -213,4 +203,5 @@ async def close_reservation(
     actor_name = user.full_name.strip() or str(user.id)
     stamp = closed_stamp(sold, actor_name, res.closed_at)
     await NoticeUpdater(callback.bot).close(res.notices, stamp)
+    await _stamp_pressed(callback.message, stamp)
     await callback.answer("Продано" if sold else "Отменил")

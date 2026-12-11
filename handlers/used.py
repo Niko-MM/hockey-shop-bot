@@ -550,9 +550,10 @@ async def _send_order(
     order: str,
     file_ids: list[str],
     title: str = "Новая бронь",
+    back: bool = False,
 ) -> None:
     card = f"{title}\n\n{order}"[:1024]
-    buttons = used_admin_keyboard(order_id)
+    buttons = used_admin_keyboard(order_id, back=back)
     if len(file_ids) > 1:
         media = [
             InputMediaPhoto(media=file_id, caption=card if index == 0 else None)
@@ -949,6 +950,7 @@ async def open_order_card(callback: CallbackQuery, callback_data: ShopCB) -> Non
         _used_order_text(stick, buyer, nick),
         [photo.file_id for photo in stick.photos],
         title=f"Заявка · ждёт {_age(order.created_at)}",
+        back=True,
     )
 
 
