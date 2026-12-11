@@ -37,9 +37,12 @@ from keyboards.menu import (
     BTN_DECK_YES,
     BTN_GRIP_LEFT,
     BTN_GRIP_RIGHT,
+    BTN_ACCESSORIES,
+    BTN_GEAR,
     BTN_KIND_GOALIE,
     BTN_KIND_PLAYER,
     BTN_REPAIRED,
+    BTN_STICKS,
     BTN_INCOME,
     BTN_ORDERS,
     BTN_SERVICE,
@@ -61,6 +64,7 @@ from states.used import UsedStickForm, UsedWriteoff
 from utils.access import IsStaff, Role, RoleResolver
 
 router = Router()
+_MENU_TEXTS = frozenset({BTN_STICKS, BTN_GEAR, BTN_ACCESSORIES, BTN_REPAIRED})
 _staff = IsStaff()
 
 KIND_PLAYER = "player"
@@ -161,6 +165,7 @@ async def pick_grip(callback: CallbackQuery, callback_data: ShopCB, state: FSMCo
     UsedStickForm.description,
     F.text,
     ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL, BTN_ORDERS}),
+    ~F.text.in_(_MENU_TEXTS),
     ~F.text.startswith("/"),
 )
 async def take_description(message: Message, state: FSMContext) -> None:
@@ -710,6 +715,7 @@ async def ask_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
     UsedWriteoff.number,
     F.text,
     ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL, BTN_ORDERS}),
+    ~F.text.in_(_MENU_TEXTS),
     ~F.text.startswith("/"),
 )
 async def take_writeoff_number(message: Message, state: FSMContext) -> None:
