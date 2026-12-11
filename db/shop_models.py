@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -140,6 +141,27 @@ class ModelColorPhoto(ShopBase):
     model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
     value_id: Mapped[int] = mapped_column(ForeignKey("attribute_values.id"), nullable=False)
     file_id: Mapped[str] = mapped_column(String(512), nullable=False)
+
+
+class ModelPhoto(ShopBase):
+    """Снимок в альбоме модели. Пустой value_id — общее фото, иначе фото этого значения."""
+
+    __tablename__ = "model_photos"
+    __table_args__ = (
+        Index("ix_model_photos_model_value_position", "model_id", "value_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_id: Mapped[int] = mapped_column(
+        ForeignKey("models.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    value_id: Mapped[int | None] = mapped_column(
+        ForeignKey("attribute_values.id"),
+        nullable=True,
+    )
+    file_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class Variant(ShopBase):

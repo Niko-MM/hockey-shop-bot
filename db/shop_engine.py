@@ -32,7 +32,23 @@ shop_session_maker = async_sessionmaker(
 
 def _migrate_shop_schema(sync_conn) -> None:
     """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет."""
+    # Таблицы ещё нет — фото переносим один раз. Иначе очищенные снимки вернулись бы.
+    fresh = not inspect(sync_conn).has_table("model_photos")
     ShopBase.metadata.create_all(sync_conn)
+    if fresh:
+        sync_conn.execute(
+            text(
+                "INSERT INTO model_photos (model_id, value_id, file_id, position) "
+                "SELECT id, NULL, photo_file_id, 0 FROM models "
+                "WHERE photo_file_id IS NOT NULL"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "INSERT INTO model_photos (model_id, value_id, file_id, position) "
+                "SELECT model_id, value_id, file_id, 0 FROM model_color_photos"
+            )
+        )
     category_columns = {column["name"] for column in inspect(sync_conn).get_columns("categories")}
     if "is_hidden" not in category_columns:
         sync_conn.execute(
