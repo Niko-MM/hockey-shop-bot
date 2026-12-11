@@ -22,7 +22,6 @@ from db.shop_models import (
 )
 from repositories.catalog_writer import CatalogWriter, CategorySectionError, Change
 from services.import_schema import (
-    ACCESSORIES_CATEGORY,
     STANDARD,
     STICKS_CATEGORY,
     ImportRow,
@@ -165,12 +164,22 @@ class SheetImporter:
         """Категория, фирма и модель из ячеек, когда по ним можно узнать модель.
 
         Пустая модель формы — «Стандарт», как при успешном разборе.
-        У клюшек и аксессуаров категория одна на лист, отдельного столбца нет.
+        У аксессуаров модель — столбец «наименование», категория — из строки.
+        У клюшек категория одна на лист, отдельного столбца нет.
         Нет фирмы или обязательной модели — модель не угадать.
         """
         brand = cells.get("фирма", "").strip()
         if not brand:
             return None
+
+        if "наименование" in self._schema.required:
+            name = cells.get("наименование", "").strip()
+            if not name:
+                return None
+            raw_category = cells.get("категория", "").strip()
+            if not raw_category:
+                return None
+            return canonical_category(raw_category), brand, name
 
         if "категория" in self._schema.required:
             raw_category = cells.get("категория", "").strip()
@@ -179,12 +188,6 @@ class SheetImporter:
             # Пустой необязательный столбец «модель» в каталоге называется «Стандарт».
             model = cells.get("модель", "").strip() or STANDARD
             return canonical_category(raw_category), brand, model
-
-        if "наименование" in self._schema.required:
-            name = cells.get("наименование", "").strip()
-            if not name:
-                return None
-            return ACCESSORIES_CATEGORY, brand, name
 
         if self._schema.section != "sticks":
             return None

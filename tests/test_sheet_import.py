@@ -16,7 +16,13 @@ from db.shop_models import (
     Variant,
 )
 from repositories.catalog_writer import CatalogWriter
-from services.import_schema import GearSchema, ImportRow, RowError, SticksSchema
+from services.import_schema import (
+    AccessoriesSchema,
+    GearSchema,
+    ImportRow,
+    RowError,
+    SticksSchema,
+)
 from services.sheet_import import ImportPreview, SheetImporter
 
 pytestmark = pytest.mark.asyncio
@@ -65,6 +71,10 @@ def _importer(session, city: ShopCity) -> SheetImporter:
 
 def _gear_importer(session, city: ShopCity) -> SheetImporter:
     return SheetImporter(GearSchema("1"), CatalogWriter(session, city))
+
+
+def _accessories_importer(session, city: ShopCity) -> SheetImporter:
+    return SheetImporter(AccessoriesSchema("1"), CatalogWriter(session, city))
 
 
 async def _stock(session) -> list[tuple]:
@@ -315,6 +325,45 @@ async def test_blank_model_price_typo_keeps_standard(shop_session):
         ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
         ("Шлемы", "gear", "Bauer", "Hyperlite", 0, 2, 14000),
         ("Шлемы", "gear", "Bauer", "Стандарт", 6, 6, 4000),
+    ]
+
+
+ACCESSORY_TYPO = """\
+Категория,Фирма,Наименование,Количество,Цена продажи
+Ленты,Howies,Белая лента,10,триста
+"""
+
+
+async def test_accessory_price_typo_keeps_existing_stock(shop_session):
+    city = await _seed(shop_session)
+    writer = CatalogWriter(shop_session, city)
+    await writer.ensure_category("Ленты", "accessories", ("Цвет",))
+    await writer.upsert(
+        ImportRow(
+            category="Ленты",
+            brand="Howies",
+            model="Белая лента",
+            attributes={"Цвет": "Стандарт"},
+            quantity=10,
+            price=300,
+        )
+    )
+    await shop_session.flush()
+
+    result = await _accessories_importer(shop_session, city).apply(ACCESSORY_TYPO)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 0
+    assert result.errors == [
+        RowError(2, "непонятная цена «триста»"),
+        RowError(2, "Howies Белая лента, Цвет Стандарт: не изменено: ошибка в строке 2"),
+    ]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
+        ("Ленты", "accessories", "Howies", "Белая лента", 10, 10, 300),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
     ]
 
 
