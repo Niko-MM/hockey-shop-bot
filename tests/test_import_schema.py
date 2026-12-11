@@ -4,6 +4,7 @@ from services.import_schema import (
     ImportRow,
     RowError,
     SticksSchema,
+    canonical_category,
 )
 
 STICK_CELLS = {
@@ -90,12 +91,11 @@ def test_gear_row_uses_sheet_category_and_color():
     assert schema.required == (
         "категория",
         "фирма",
-        "модель",
         "размер",
         "количество",
         "цена продажи",
     )
-    assert schema.optional == ("цвет",)
+    assert schema.optional == ("модель", "цвет")
 
     result = schema.parse_row(
         4,
@@ -122,29 +122,119 @@ def test_gear_row_uses_sheet_category_and_color():
     ]
 
 
-def test_gear_without_color_keeps_only_size():
+def test_canonical_category_aliases_and_plain_name():
+    assert canonical_category("Шорты") == "Трусы"
+    assert canonical_category("ТЕРМОБЕЛЬЁ") == "Термо"
+    assert canonical_category("термобелье") == "Термо"
+    assert canonical_category("Краги") == "Перчатки"
+    assert canonical_category("Перчатки/Краги") == "Перчатки"
+    assert canonical_category("  Щитки  ") == "Щитки"
+
+
+def test_gear_alias_and_blank_model_become_standard():
+    shorts = GearSchema("gear-gid").parse_row(
+        2,
+        {
+            "категория": "Шорты",
+            "фирма": "Bauer",
+            "размер": "L",
+            "количество": "1",
+            "цена продажи": "5000",
+        },
+    )
+    thermal = GearSchema("gear-gid").parse_row(
+        3,
+        {
+            "категория": "ТЕРМОБЕЛЬЁ",
+            "фирма": "CCM",
+            "модель": "",
+            "размер": "L",
+            "количество": "4",
+            "цена продажи": "2500",
+        },
+    )
+
+    assert shorts == [
+        ImportRow(
+            category="Трусы",
+            brand="Bauer",
+            model="Стандарт",
+            attributes={"Размер": "L", "Цвет": "Стандарт"},
+            quantity=1,
+            price=5000,
+        )
+    ]
+    assert thermal == [
+        ImportRow(
+            category="Термо",
+            brand="CCM",
+            model="Стандарт",
+            attributes={"Размер": "L", "Цвет": "Стандарт"},
+            quantity=4,
+            price=2500,
+        )
+    ]
+
+
+def test_gear_blank_color_is_standard():
     result = GearSchema("gear-gid").parse_row(
         4,
         {
-            "категория": "Шлемы",
+            "категория": "Коньки",
             "фирма": "Bauer",
-            "модель": "Hyperlite",
-            "размер": "M",
-            "количество": "2",
-            "цена продажи": "14000",
+            "модель": "X5",
+            "размер": "9",
+            "количество": "1",
+            "цена продажи": "18000",
         },
     )
 
     assert result == [
         ImportRow(
-            category="Шлемы",
+            category="Коньки",
             brand="Bauer",
-            model="Hyperlite",
-            attributes={"Размер": "M"},
-            quantity=2,
-            price=14000,
+            model="X5",
+            attributes={"Размер": "9", "Цвет": "Стандарт"},
+            quantity=1,
+            price=18000,
         )
     ]
+
+
+def test_gear_foreign_system_category_is_row_error():
+    schema = GearSchema("gear-gid")
+    cells = {
+        "фирма": "Bauer",
+        "размер": "L",
+        "количество": "1",
+        "цена продажи": "1000",
+    }
+
+    assert schema.parse_row(4, {**cells, "категория": "Клюшки"}) == RowError(
+        4, "категория «Клюшки» относится к другому разделу"
+    )
+    assert schema.parse_row(5, {**cells, "категория": "Аксессуары"}) == RowError(
+        5, "категория «Аксессуары» относится к другому разделу"
+    )
+    assert schema.parse_row(6, {**cells, "категория": "Вратарские клюшки"}) == RowError(
+        6, "категория «Вратарские клюшки» относится к другому разделу"
+    )
+
+
+def test_schema_owns_its_categories():
+    sticks = SticksSchema("sticks-gid")
+    gear = GearSchema("gear-gid")
+
+    assert sticks.owns("Клюшки") is True
+    assert sticks.owns("Вратарские клюшки") is False
+    assert sticks.owns("Шлемы") is False
+
+    assert gear.owns("Шлемы") is True
+    assert gear.owns("Трусы") is True
+    assert gear.owns("Гамаши") is True
+    assert gear.owns("Клюшки") is False
+    assert gear.owns("Аксессуары") is False
+    assert gear.owns("Вратарские клюшки") is False
 
 
 def test_gear_empty_size_returns_row_number():

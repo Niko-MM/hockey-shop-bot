@@ -10,14 +10,37 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import ClassVar
 
-from utils.sheet import normalize_flex, parse_color_cell, parse_price, parse_sheet_qty
+from db.shop_seed import CATEGORIES, SYSTEM_CATEGORIES
+from utils.sheet import normalize_flex, normalize_name, parse_color_cell, parse_price, parse_sheet_qty
 
 STICKS_CATEGORY = "Клюшки"
 ACCESSORIES_CATEGORY = "Аксессуары"
-STANDARD_COLOR = "Стандарт"
+STANDARD = "Стандарт"
 
 _QTY = "количество"
 _PRICE = "цена продажи"
+
+# Имена листа, которые в каталоге называются иначе. Ключ — normalize_name.
+CATEGORY_ALIASES: dict[str, str] = {
+    normalize_name("шорты"): "Трусы",
+    normalize_name("термобелье"): "Термо",
+    normalize_name("термобельё"): "Термо",
+    normalize_name("краги"): "Перчатки",
+    normalize_name("перчатки/краги"): "Перчатки",
+}
+
+# Системная категория и её раздел. Чужое имя в строке листа — ошибка.
+_SYSTEM_SECTION: dict[str, tuple[str, str]] = {
+    normalize_name(name): (name, section)
+    for name, section, _fields in CATEGORIES
+    if name in SYSTEM_CATEGORIES
+}
+
+
+def canonical_category(raw: str) -> str:
+    """Алиас листа или исходное имя без лишних пробелов."""
+    cleaned = " ".join(raw.split())
+    return CATEGORY_ALIASES.get(normalize_name(cleaned), cleaned)
 
 
 @dataclass(frozen=True)
@@ -53,6 +76,20 @@ class SheetSchema(ABC):
     @abstractmethod
     def parse_row(self, row_num: int, cells: dict[str, str]) -> list[ImportRow] | RowError:
         """Ячейки одной строки → позиции каталога или ошибка с номером строки."""
+
+    def owns(self, category_name: str) -> bool:
+        """Категории своего раздела. Системное имя чужого раздела — нет."""
+        found = _SYSTEM_SECTION.get(normalize_name(category_name))
+        if found is None:
+            return True
+        return found[1] == self.section
+
+    def _foreign_category(self, row_num: int, category: str) -> RowError | None:
+        found = _SYSTEM_SECTION.get(normalize_name(category))
+        if found is None or found[1] == self.section:
+            return None
+        official, _owner = found
+        return RowError(row_num, f"категория «{official}» относится к другому разделу")
 
     def _texts(
         self,
@@ -111,6 +148,10 @@ class SticksSchema(SheetSchema):
     required = ("фирма", "модель", "хват", "флекс", "загиб", _QTY, _PRICE)
     optional = ("цвет",)
 
+    def owns(self, category_name: str) -> bool:
+        """Только «Клюшки»: «Вратарские клюшки» этот лист не ведёт."""
+        return normalize_name(category_name) == normalize_name(STICKS_CATEGORY)
+
     def parse_row(self, row_num: int, cells: dict[str, str]) -> list[ImportRow] | RowError:
         packed = self._common(row_num, cells, ("фирма", "модель", "хват", "флекс", "загиб"))
         if isinstance(packed, RowError):
@@ -124,7 +165,7 @@ class SticksSchema(SheetSchema):
         rows: list[ImportRow] = []
         for part_qty, color in colors:
             # Пустая ячейка и нераспределённый остаток в каталоге называются «Стандарт».
-            color_name = STANDARD_COLOR if color is None else color
+            color_name = STANDARD if color is None else color
             rows.append(
                 ImportRow(
                     category=STICKS_CATEGORY,
@@ -144,27 +185,33 @@ class SticksSchema(SheetSchema):
 
 
 class GearSchema(SheetSchema):
-    """Форма. Категория берётся из строки, цвет — если ячейка заполнена."""
+    """Форма. Категория берётся из строки, пустые модель и цвет — «Стандарт»."""
 
     section = "gear"
-    required = ("категория", "фирма", "модель", "размер", _QTY, _PRICE)
-    optional = ("цвет",)
+    required = ("категория", "фирма", "размер", _QTY, _PRICE)
+    optional = ("модель", "цвет")
+
+    def owns(self, category_name: str) -> bool:
+        """Любая категория раздела «Форма»."""
+        return super().owns(category_name)
 
     def parse_row(self, row_num: int, cells: dict[str, str]) -> list[ImportRow] | RowError:
-        packed = self._common(row_num, cells, ("категория", "фирма", "модель", "размер"))
+        packed = self._common(row_num, cells, ("категория", "фирма", "размер"))
         if isinstance(packed, RowError):
             return packed
-        (category, brand, model, size), quantity, price = packed
-        attributes = {"Размер": size}
-        color = cells.get("цвет", "").strip()
-        if color:
-            attributes["Цвет"] = color
+        (category_raw, brand, size), quantity, price = packed
+        category = canonical_category(category_raw)
+        foreign = self._foreign_category(row_num, category)
+        if foreign is not None:
+            return foreign
+        model = cells.get("модель", "").strip() or STANDARD
+        color = cells.get("цвет", "").strip() or STANDARD
         return [
             ImportRow(
                 category=category,
                 brand=brand,
                 model=model,
-                attributes=attributes,
+                attributes={"Размер": size, "Цвет": color},
                 quantity=quantity,
                 price=price,
             )
