@@ -360,3 +360,126 @@ async def test_category_section_error_skips_row_and_imports_the_rest(shop_sessio
     jet = await _batch(shop_session, "Jetspeed")
     assert fly.remaining_quantity == 4
     assert jet.remaining_quantity == 3
+
+
+X5_CONFLICT = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,X5,левый,70,P92,чёрный,2,10000
+Bauer,X5,левый,70,P92,,1,9000
+"""
+
+X5_COLORS = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,X5,левый,70,P92,чёрный,2,10000
+Bauer,X5,левый,70,P92,белый,1,9000
+"""
+
+X5_SPLIT = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,X5,левый,70,P92,2 чёрный,4,10000
+"""
+
+X5_STANDARD = "Bauer X5, Хват левый, Загиб P92, Флекс 70, Цвет Стандарт"
+
+
+async def test_sticks_sheet_does_not_zero_goalie_batch(shop_session):
+    city = await _seed(shop_session)
+    await CatalogWriter(shop_session, city).upsert(
+        ImportRow(
+            category="Вратарские клюшки",
+            brand="Bauer",
+            model="Supreme",
+            attributes={"Хват": "левый", "Цвет": "белый", "Флекс": "26", "Загиб": "P31"},
+            quantity=4,
+            price=20000,
+        )
+    )
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(SHEET)
+
+    assert result.zeroed_count == 1
+    assert result.errors == []
+    assert await _stock(shop_session) == [
+        ("Вратарские клюшки", "sticks", "Bauer", "Supreme", 4, 4, 20000),
+        ("Клюшки", "sticks", "Bauer", "Flylite", 2, 4, 9900),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Клюшки", "sticks", "Warrior", "Alpha", 1, 1, 8000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+
+
+async def test_blank_color_rejected_when_model_has_real_color(shop_session):
+    city = await _seed(shop_session)
+
+    result = await _importer(shop_session, city).apply(X5_CONFLICT)
+
+    assert result.created_count == 1
+    assert result.updated_count == 0
+    assert result.zeroed_count == 2
+    assert result.errors == [RowError(3, "у модели есть цвета, укажите цвет")]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 0, 4, 12990),
+        ("Клюшки", "sticks", "Bauer", "X5", 2, 2, 10000),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+
+
+async def test_rejected_standard_row_is_not_zeroed(shop_session):
+    city = await _seed(shop_session)
+    await CatalogWriter(shop_session, city).upsert(
+        _stick("Bauer", "X5", "левый", "70", "Стандарт", "P92", 6, 8000)
+    )
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(X5_CONFLICT)
+
+    assert result.created_count == 1
+    assert result.updated_count == 0
+    assert result.zeroed_count == 2
+    assert result.errors == [
+        RowError(3, "у модели есть цвета, укажите цвет"),
+        RowError(3, f"{X5_STANDARD}: не изменено: ошибка в строке 3"),
+    ]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 0, 4, 12990),
+        ("Клюшки", "sticks", "Bauer", "X5", 6, 6, 8000),
+        ("Клюшки", "sticks", "Bauer", "X5", 2, 2, 10000),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+
+
+async def test_two_real_colors_of_one_model_import(shop_session):
+    city = await _seed(shop_session)
+
+    result = await _importer(shop_session, city).apply(X5_COLORS)
+
+    assert result.created_count == 2
+    assert result.updated_count == 0
+    assert result.zeroed_count == 2
+    assert result.errors == []
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 0, 4, 12990),
+        ("Клюшки", "sticks", "Bauer", "X5", 2, 2, 10000),
+        ("Клюшки", "sticks", "Bauer", "X5", 1, 1, 9000),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+
+
+async def test_color_remainder_rejected_when_same_row_has_real_color(shop_session):
+    city = await _seed(shop_session)
+
+    result = await _importer(shop_session, city).apply(X5_SPLIT)
+
+    assert result.created_count == 1
+    assert result.updated_count == 0
+    assert result.errors == [RowError(2, "у модели есть цвета, укажите цвет")]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 0, 4, 12990),
+        ("Клюшки", "sticks", "Bauer", "X5", 2, 2, 10000),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]

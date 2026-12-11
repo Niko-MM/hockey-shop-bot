@@ -83,21 +83,31 @@ class SheetImporter:
             # Шапку прочитать не вышло — раздел не трогаем, иначе пустой файл обнулит склад.
             return ImportPreview(0, 0, 0, [RowError(1, error)], [])
 
+        parsed_rows = [
+            (row_num, cells, self._schema.parse_row(row_num, cells))
+            for row_num, cells in rows
+        ]
+        # «Стандарт» рядом с чёрным или белым не говорит, какой остаток писать.
+        conflicts = _standard_color_conflicts(parsed_rows)
+
         created = 0
         updated = 0
         errors: list[RowError] = []
         changes: list[str] = []
         seen: set[int] = set()
-        # Вариант → номер строки с ошибкой разбора. Обнуление этот вариант пропускает.
+        # Вариант → номер строки, которую не записали. Обнуление этот вариант пропускает.
         protected: dict[int, int] = {}
 
-        for row_num, cells in rows:
-            parsed = self._schema.parse_row(row_num, cells)
+        for row_num, cells, parsed in parsed_rows:
             if isinstance(parsed, RowError):
                 errors.append(parsed)
                 await self._protect_failed_row(cells, row_num, protected)
                 continue
-            for row in parsed:
+            for index, row in enumerate(parsed):
+                if (row_num, index) in conflicts:
+                    errors.append(RowError(row_num, "у модели есть цвета, укажите цвет"))
+                    await self._protect_rejected_row(row, row_num, protected)
+                    continue
                 # Чужой раздел — ошибка этой строки. Остальные строки листа пишутся дальше.
                 try:
                     await self._writer.ensure_category(
@@ -138,6 +148,17 @@ class SheetImporter:
             return
         category_name, brand_name, model_name = identity
         for variant_id in await self._model_variant_ids(category_name, brand_name, model_name):
+            protected.setdefault(variant_id, row_num)
+
+    async def _protect_rejected_row(
+        self,
+        row: ImportRow,
+        row_num: int,
+        protected: dict[int, int],
+    ) -> None:
+        """Строку со «Стандарт» отклонили. Уже лежащий вариант этой строки не обнуляем."""
+        variant_id = await self._variant_id(row)
+        if variant_id is not None:
             protected.setdefault(variant_id, row_num)
 
     def _failed_identity(self, cells: dict[str, str]) -> tuple[str, str, str] | None:
@@ -251,14 +272,15 @@ class SheetImporter:
         errors: list[RowError],
         changes: list[str],
     ) -> int:
-        """Остаток партий раздела, которых нет на листе, становится 0.
+        """Остаток партий своего листа, которых нет в снимке, становится 0.
 
-        Партию оставляем: на неё ссылаются брони. Ниже числа waiting не опускаем —
+        schema.owns оставляет чужие категории раздела: лист «Клюшки» не трогает
+        «Вратарские клюшки». Партию с бронями waiting не опускаем ниже их числа —
         ту же границу держит upsert. Вариант из protected на листе был, но строка
-        не разобралась: остаток прежний, в ошибки пишем номер этой строки.
+        не записалась: остаток прежний, в ошибки пишем номер этой строки.
         """
         stmt = (
-            select(ShopBatch)
+            select(ShopBatch, Category.name)
             .join(Variant, ShopBatch.variant_id == Variant.id)
             .join(ProductModel, Variant.model_id == ProductModel.id)
             .join(Category, ProductModel.category_id == Category.id)
@@ -270,10 +292,12 @@ class SheetImporter:
         )
         if seen:
             stmt = stmt.where(ShopBatch.variant_id.notin_(list(seen)))
-        batches = (await self._session.scalars(stmt)).all()
+        batches = (await self._session.execute(stmt)).all()
 
         zeroed = 0
-        for batch in batches:
+        for batch, category_name in batches:
+            if not self._schema.owns(category_name):
+                continue
             if batch.remaining_quantity == 0:
                 continue
             if batch.variant_id in protected:
@@ -321,6 +345,37 @@ class SheetImporter:
             )
         ).all()
         return _label(brand, model, [(name, value) for name, value in attrs])
+
+
+def _standard_color_conflicts(
+    parsed_rows: list[tuple[int, dict[str, str], list[ImportRow] | RowError]],
+) -> set[tuple[int, int]]:
+    """(номер строки, индекс позиции) со цветом «Стандарт», если у модели есть и настоящий цвет.
+
+    Модель — категория, фирма и модель. Пустой цвет в каталоге называется «Стандарт».
+    """
+    grouped: dict[tuple[str, str, str], list[tuple[int, int, str]]] = {}
+    for row_num, _cells, parsed in parsed_rows:
+        if isinstance(parsed, RowError):
+            continue
+        for index, row in enumerate(parsed):
+            if "Цвет" not in row.attributes:
+                continue
+            color = row.attributes["Цвет"]
+            grouped.setdefault((row.category, row.brand, row.model), []).append(
+                (row_num, index, color)
+            )
+
+    rejected: set[tuple[int, int]] = set()
+    for items in grouped.values():
+        has_real = any(color != STANDARD for _row_num, _index, color in items)
+        has_standard = any(color == STANDARD for _row_num, _index, color in items)
+        if not (has_real and has_standard):
+            continue
+        for row_num, index, color in items:
+            if color == STANDARD:
+                rejected.add((row_num, index))
+    return rejected
 
 
 def _price_or_qty_changed(change: Change) -> bool:
