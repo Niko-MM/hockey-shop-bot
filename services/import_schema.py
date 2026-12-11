@@ -219,23 +219,32 @@ class GearSchema(SheetSchema):
 
 
 class AccessoriesSchema(SheetSchema):
-    """Аксессуары. Наименование листа — это модель, категория одна на весь лист."""
+    """Аксессуары. Категория берётся из строки, наименование — модель, пустой цвет — «Стандарт»."""
 
     section = "accessories"
-    required = ("фирма", "наименование", _QTY, _PRICE)
-    optional = ()
+    required = ("категория", "фирма", "наименование", _QTY, _PRICE)
+    optional = ("цвет",)
+
+    def owns(self, category_name: str) -> bool:
+        """Любая категория раздела «Аксессуары»."""
+        return super().owns(category_name)
 
     def parse_row(self, row_num: int, cells: dict[str, str]) -> list[ImportRow] | RowError:
-        packed = self._common(row_num, cells, ("фирма", "наименование"))
+        packed = self._common(row_num, cells, ("категория", "фирма", "наименование"))
         if isinstance(packed, RowError):
             return packed
-        (brand, name), quantity, price = packed
+        (category_raw, brand, name), quantity, price = packed
+        category = canonical_category(category_raw)
+        foreign = self._foreign_category(row_num, category)
+        if foreign is not None:
+            return foreign
+        color = cells.get("цвет", "").strip() or STANDARD
         return [
             ImportRow(
-                category=ACCESSORIES_CATEGORY,
+                category=category,
                 brand=brand,
                 model=name,
-                attributes={},
+                attributes={"Цвет": color},
                 quantity=quantity,
                 price=price,
             )

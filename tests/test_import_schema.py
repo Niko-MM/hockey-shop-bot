@@ -6,6 +6,7 @@ from services.import_schema import (
     SticksSchema,
     canonical_category,
 )
+from utils.sheet import iter_sheet_rows
 
 STICK_CELLS = {
     "фирма": "Bauer",
@@ -236,6 +237,12 @@ def test_schema_owns_its_categories():
     assert gear.owns("Аксессуары") is False
     assert gear.owns("Вратарские клюшки") is False
 
+    accessories = AccessoriesSchema("accessories-gid")
+    assert accessories.owns("Аксессуары") is True
+    assert accessories.owns("Ленты") is True
+    assert accessories.owns("Клюшки") is False
+    assert accessories.owns("Вратарские клюшки") is False
+
 
 def test_gear_empty_size_returns_row_number():
     result = GearSchema("gear-gid").parse_row(
@@ -253,42 +260,80 @@ def test_gear_empty_size_returns_row_number():
     assert result == RowError(6, "пустой столбец «размер»")
 
 
-def test_accessories_name_becomes_model():
+def test_accessories_blank_color_is_standard():
     schema = AccessoriesSchema("accessories-gid")
 
     assert schema.section == "accessories"
     assert schema.gid == "accessories-gid"
-    assert schema.required == ("фирма", "наименование", "количество", "цена продажи")
-    assert schema.optional == ()
+    assert schema.required == (
+        "категория",
+        "фирма",
+        "наименование",
+        "количество",
+        "цена продажи",
+    )
+    assert schema.optional == ("цвет",)
 
     result = schema.parse_row(
-        3,
+        2,
         {
-            "фирма": "CCM",
-            "наименование": "Лента",
+            "категория": "Ленты",
+            "фирма": "Howies",
+            "наименование": "Белая лента",
+            "цвет": "",
             "количество": "10",
-            "цена продажи": "500",
+            "цена продажи": "300",
         },
     )
 
     assert result == [
         ImportRow(
-            category="Аксессуары",
-            brand="CCM",
-            model="Лента",
-            attributes={},
+            category="Ленты",
+            brand="Howies",
+            model="Белая лента",
+            attributes={"Цвет": "Стандарт"},
             quantity=10,
-            price=500,
+            price=300,
         )
     ]
+
+
+def test_accessories_header_requires_category():
+    schema = AccessoriesSchema("accessories-gid")
+    required = {title: title for title in schema.required}
+    optional = {title: title for title in schema.optional}
+    text = "Фирма,Наименование,Цвет,Количество,Цена продажи\nHowies,Белая лента,,10,300\n"
+
+    _mapping, rows, error = iter_sheet_rows(text, required, optional)
+
+    assert error == "нет обязательного столбца: категория"
+    assert rows == []
+
+
+def test_accessories_foreign_system_category_is_row_error():
+    schema = AccessoriesSchema("accessories-gid")
+    cells = {
+        "фирма": "Howies",
+        "наименование": "Белая лента",
+        "количество": "10",
+        "цена продажи": "300",
+    }
+
+    assert schema.parse_row(4, {**cells, "категория": "Клюшки"}) == RowError(
+        4, "категория «Клюшки» относится к другому разделу"
+    )
+    assert schema.parse_row(5, {**cells, "категория": "Вратарские клюшки"}) == RowError(
+        5, "категория «Вратарские клюшки» относится к другому разделу"
+    )
 
 
 def test_accessories_bad_price_returns_row_number():
     result = AccessoriesSchema("accessories-gid").parse_row(
         9,
         {
-            "фирма": "CCM",
-            "наименование": "Лента",
+            "категория": "Ленты",
+            "фирма": "Howies",
+            "наименование": "Белая лента",
             "количество": "10",
             "цена продажи": "бесплатно",
         },
