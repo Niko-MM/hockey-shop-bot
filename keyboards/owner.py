@@ -8,6 +8,7 @@ sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
 cat (item_id = id категории) — карточка категории;
 cat_hide, cat_show — видимость категории;
+cat_zero — спросить обнуление, cat_zero_ok — обнулить (item_id = id категории);
 cat_del — спросить удаление, cat_ok — удалить (item_id = id категории);
 photos с item_id — модели этой категории;
 photo (item_id = id модели; extra = value_id цвета, 0 — общее фото) — снимок;
@@ -121,7 +122,7 @@ def categories_keyboard(rows: Sequence[CategoryView]) -> InlineKeyboardMarkup:
 
 
 def category_card_keyboard(card: CategoryCard) -> InlineKeyboardMarkup:
-    """Видимость, фото моделей и удаление, если категорию можно стереть."""
+    """Видимость, фото моделей, обнуление при свободном остатке и удаление."""
     builder = InlineKeyboardBuilder()
     if card.is_hidden:
         builder.button(
@@ -137,12 +138,32 @@ def category_card_keyboard(card: CategoryCard) -> InlineKeyboardMarkup:
         text="Фото моделей",
         callback_data=OwnerCB(action="photos", item_id=card.id).pack(),
     )
+    if card.free_count > 0:
+        builder.button(
+            text="Обнулить остатки",
+            callback_data=OwnerCB(action="cat_zero", item_id=card.id).pack(),
+        )
     if card.can_delete:
         builder.button(
             text="Удалить",
             callback_data=OwnerCB(action="cat_del", item_id=card.id).pack(),
         )
     builder.button(text="« Категории", callback_data=OwnerCB(action="categories").pack())
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def category_reset_keyboard(category_id: int) -> InlineKeyboardMarkup:
+    """«Да, обнулить» обнуляет свободный остаток, «Отмена» возвращает на карточку."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Да, обнулить",
+        callback_data=OwnerCB(action="cat_zero_ok", item_id=category_id).pack(),
+    )
+    builder.button(
+        text="Отмена",
+        callback_data=OwnerCB(action="cat", item_id=category_id).pack(),
+    )
     builder.adjust(1)
     return builder.as_markup()
 
