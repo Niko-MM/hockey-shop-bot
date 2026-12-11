@@ -12,6 +12,7 @@ from handlers.common import router as common_router
 from handlers.menu import router as menu_router
 from handlers.orders import router as orders_router
 from handlers.owner import router as owner_router
+from handlers.service import router as service_router
 from handlers.shop import router as shop_router
 from handlers.used import router as used_router
 from middlewares.db import DbSessionMiddleware
@@ -32,6 +33,8 @@ async def main() -> None:
     dp.include_router(common_router)
     dp.include_router(owner_router)
     dp.include_router(orders_router)
+    # Раньше used: «Списать по номеру» забирает сервис, пока старый woff живёт в used.
+    dp.include_router(service_router)
     dp.include_router(used_router)
     # Раньше shop: кнопки «Клюшки», «Форма» и «Аксессуары» разбирает каталог.
     dp.include_router(catalog_router)
