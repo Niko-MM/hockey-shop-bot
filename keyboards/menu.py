@@ -30,8 +30,8 @@ BTN_DECK_NEXT = "›"
 
 def staff_menu() -> ReplyKeyboardMarkup:
     keyboard = [
-        [KeyboardButton(text=BTN_ADD_USED), KeyboardButton(text=BTN_ORDERS)],
-        [KeyboardButton(text=BTN_SERVICE)],
+        [KeyboardButton(text=BTN_SERVICE), KeyboardButton(text=BTN_ADD_USED)],
+        [KeyboardButton(text=BTN_ORDERS)],
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
