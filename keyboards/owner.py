@@ -12,7 +12,8 @@ cat_zero — спросить обнуление, cat_zero_ok — обнулит
 cat_del — спросить удаление, cat_ok — удалить (item_id = id категории);
 photos с item_id — модели этой категории;
 photo (item_id = id модели; extra = value_id цвета, 0 — общее фото) — снимок;
-photo_new — ждать новый снимок, photo_clear — убрать снимок (extra = value_id, 0 — общее).
+photo_new — добавить фото, photo_done — закончить приём;
+photo_clear — очистить все фото (extra = value_id, 0 — общее).
 """
 
 from __future__ import annotations
@@ -264,15 +265,15 @@ def photo_actions_keyboard(
     category_id: int,
     value_id: int = 0,
 ) -> InlineKeyboardMarkup:
-    """«Заменить» ждёт новый снимок, «Убрать» снимает текущий. value_id цвета — в extra."""
+    """«Добавить фото» ждёт снимки, «Очистить все фото» снимает все. value_id цвета — в extra."""
     extra = str(value_id)
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="Заменить",
+        text="Добавить фото",
         callback_data=OwnerCB(action="photo_new", item_id=model_id, extra=extra).pack(),
     )
     builder.button(
-        text="Убрать",
+        text="Очистить все фото",
         callback_data=OwnerCB(action="photo_clear", item_id=model_id, extra=extra).pack(),
     )
     builder.button(
@@ -280,5 +281,21 @@ def photo_actions_keyboard(
         callback_data=OwnerCB(action="photos", item_id=category_id).pack(),
     )
     _back(builder)
-    builder.adjust(2, 1, 1)
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def photo_collect_keyboard(model_id: int, value_id: int = 0) -> InlineKeyboardMarkup:
+    """«Готово» заканчивает приём, «Очистить все фото» снимает все. value_id цвета — в extra."""
+    extra = str(value_id)
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Готово",
+        callback_data=OwnerCB(action="photo_done", item_id=model_id, extra=extra).pack(),
+    )
+    builder.button(
+        text="Очистить все фото",
+        callback_data=OwnerCB(action="photo_clear", item_id=model_id, extra=extra).pack(),
+    )
+    builder.adjust(1)
     return builder.as_markup()

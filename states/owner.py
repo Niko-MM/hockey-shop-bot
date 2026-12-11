@@ -14,6 +14,6 @@ class SheetImport(StatesGroup):
 
 
 class AttachPhoto(StatesGroup):
-    """Ожидание фото. В данных: model_id и value_id (0 — общее фото)."""
+    """Ожидание фото. В данных: model_id, value_id (0 — общее фото), group_id (последний media_group_id, на который уже ответили)."""
 
     photo = State()
