@@ -83,9 +83,14 @@ _SECTION_ORDER = {key: index for index, key in enumerate(_SECTIONS)}
 
 
 def _admin_label(admin: ShopAdmin) -> str:
+    telegram_id = str(admin.telegram_id)
     if admin.username:
+        if admin.name == telegram_id:
+            return f"@{admin.username} ({telegram_id})"
         return f"{admin.name} (@{admin.username})"
-    return f"{admin.name} · {admin.telegram_id}"
+    if admin.name != telegram_id:
+        return f"{admin.name} ({telegram_id})"
+    return f"ID: {telegram_id}"
 
 
 async def _admins_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]:
@@ -93,6 +98,21 @@ async def _admins_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup
     rows = [(admin.telegram_id, _admin_label(admin)) for admin in admins]
     text = "Админы" if rows else "Админов пока нет."
     return text, admins_keyboard(rows)
+
+
+async def _refresh_admin_chats(session: AsyncSession, bot: Bot) -> None:
+    """Подтянуть имя и ник, если в строке только ID или нет username."""
+    for row in await AdminRepository(session).list():
+        if row.name != str(row.telegram_id) and row.username is not None:
+            continue
+        try:
+            chat = await bot.get_chat(row.telegram_id)
+        except (TelegramBadRequest, TelegramForbiddenError):
+            continue
+        full_name = (chat.full_name or "").strip()
+        if full_name:
+            row.name = full_name[:200]
+        row.username = chat.username or None
 
 
 def _forwarded_user(message: Message) -> User | None:
@@ -471,12 +491,14 @@ async def show_admins(
     callback: CallbackQuery,
     state: FSMContext,
     session: AsyncSession,
+    bot: Bot,
 ) -> None:
     await state.clear()
     await callback.answer()
     message = callback.message
     if not isinstance(message, Message):
         return
+    await _refresh_admin_chats(session, bot)
     text, markup = await _admins_view(session)
     await _show_text(message, text, markup, edit=True)
 
