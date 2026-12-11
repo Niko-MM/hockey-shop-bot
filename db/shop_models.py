@@ -265,6 +265,24 @@ class ShopReservation(ShopBase):
     notices: Mapped[list["ReservationNotice"]] = relationship(back_populates="reservation")
 
 
+class OrderNumber(ShopBase):
+    """Сквозной номер заявки. Каталог — kind shop, б/у клюшка — used.
+
+    id выдаёт сама база и не повторяет его, даже если строку потом удалили.
+    """
+
+    __tablename__ = "order_numbers"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
 class UsedStickStatus(str, Enum):
     """Колода, бронь или продажа одной б/у клюшки."""
 

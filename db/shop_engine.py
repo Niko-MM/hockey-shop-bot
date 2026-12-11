@@ -102,6 +102,39 @@ def _migrate_shop_schema(sync_conn) -> None:
             "AND category_id IN (SELECT id FROM categories WHERE section = 'sticks')"
         )
     )
+    # Следующий номер — выше уже занятых id б/у и order_no каталога.
+    # Строку seq пишем один раз: повторный запуск её не сдвигает.
+    sync_conn.execute(
+        text(
+            "INSERT INTO sqlite_sequence (name, seq) "
+            "SELECT 'order_numbers', MAX("
+            "COALESCE((SELECT MAX(id) FROM used_sticks), 0), "
+            "COALESCE((SELECT MAX(order_no) FROM reservations), 0)) "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM sqlite_sequence WHERE name = 'order_numbers')"
+        )
+    )
+    # Живые брони каталога с номером б/у клюшки получают новый номер.
+    # Закрытые заказы (sold, cancelled) не трогаем.
+    colliding = sync_conn.execute(
+        text(
+            "SELECT DISTINCT reservations.order_no FROM reservations "
+            "JOIN used_sticks ON used_sticks.id = reservations.order_no "
+            "WHERE reservations.status = 'waiting' "
+            "ORDER BY reservations.order_no"
+        )
+    ).all()
+    for (old_no,) in colliding:
+        new_id = sync_conn.execute(
+            text("INSERT INTO order_numbers (kind) VALUES ('shop') RETURNING id")
+        ).scalar_one()
+        sync_conn.execute(
+            text(
+                "UPDATE reservations SET order_no = :new_id "
+                "WHERE status = 'waiting' AND order_no = :old_no"
+            ),
+            {"new_id": new_id, "old_no": old_no},
+        )
 
 
 async def init_shop_db() -> None:
