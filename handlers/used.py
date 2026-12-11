@@ -58,10 +58,9 @@ from keyboards.menu import (
 from repositories.orders import OrdersRepository
 from services.order_code import allocate, order_code
 from services.order_notices import NoticeUpdater, closed_stamp
-from keyboards.service import service_menu
 from services.checkout import CheckoutText
 from services.notify import StaffNotifier
-from states.used import UsedStickForm, UsedWriteoff
+from states.used import UsedStickForm
 from utils.access import IsStaff, Role, RoleResolver
 
 router = Router()
@@ -669,14 +668,6 @@ async def deck_exit(message: Message, state: FSMContext) -> None:
     await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
 
 
-def _writeoff_keyboard(stick_id: int) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.button(text="Списать", callback_data=ShopCB(action="woff_yes", item_id=stick_id).pack())
-    builder.button(text="Отмена", callback_data=ShopCB(action="woff_no").pack())
-    builder.adjust(2)
-    return builder.as_markup()
-
-
 async def _staff_user(event: Message | CallbackQuery) -> bool:
     """Списание и заявки: владелец или админ. Сессия закрывается до записи в базу."""
     async with shop_session_maker() as session:
@@ -699,102 +690,6 @@ async def _reply_menu(user) -> ReplyKeyboardMarkup:
     async with shop_session_maker() as session:
         role = await RoleResolver.role_of(session, user.id)
     return menu_for(role)
-
-
-@router.callback_query(ShopCB.filter(F.action == "woff"))
-async def ask_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await _staff_user(callback):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(UsedWriteoff.number)
-    await callback.answer()
-    if callback.message:
-        await callback.message.edit_text("Номер б/у клюшки, например 0001.")
-
-
-@router.message(
-    UsedWriteoff.number,
-    F.text,
-    ~F.text.in_({BTN_INCOME, BTN_SERVICE, BTN_USED_JOURNAL, BTN_ORDERS}),
-    ~F.text.in_(_MENU_TEXTS),
-    ~F.text.startswith("/"),
-)
-async def take_writeoff_number(message: Message, state: FSMContext) -> None:
-    if not await _staff_user(message):
-        await state.clear()
-        await message.answer("Нет доступа.", reply_markup=buyer_menu())
-        return
-    raw = (message.text or "").strip().lstrip("#")
-    if not raw.isdigit():
-        await message.answer("Номер как 0001.")
-        return
-    stick_id = int(raw)
-    async with shop_session_maker() as session:
-        stick = await session.scalar(
-            select(UsedStick)
-            .where(UsedStick.id == stick_id)
-            .options(selectinload(UsedStick.photos))
-        )
-        if stick is None:
-            await message.answer("Такого номера нет.")
-            return
-        if stick.status == UsedStickStatus.RESERVED:
-            await message.answer(f"Клюшка {order_code(stick.id)} в брони. Сначала отмени бронь.")
-            return
-        if stick.status != UsedStickStatus.AVAILABLE:
-            await message.answer(f"Клюшка {order_code(stick.id)} уже не в колоде.")
-            return
-        session.expunge(stick)
-    await state.clear()
-    caption = _deck_caption(stick)
-    markup = _writeoff_keyboard(stick.id)
-    if stick.photos:
-        await message.answer_photo(stick.photos[0].file_id, caption=caption, reply_markup=markup)
-        return
-    await message.answer(caption, reply_markup=markup)
-
-
-@router.callback_query(ShopCB.filter(F.action == "woff_yes"))
-async def confirm_used_writeoff(callback: CallbackQuery, callback_data: ShopCB) -> None:
-    if not await _staff_user(callback):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    async with shop_session_maker() as session:
-        stick = await session.get(UsedStick, callback_data.item_id)
-        if stick is None:
-            await callback.answer("Такого номера нет", show_alert=True)
-            return
-        if stick.status == UsedStickStatus.RESERVED:
-            await callback.answer("Сначала отмени бронь", show_alert=True)
-            return
-        if not await _swap_status(
-            session, stick.id, UsedStickStatus.AVAILABLE, UsedStickStatus.WRITTEN_OFF
-        ):
-            await callback.answer("Уже не в колоде", show_alert=True)
-            return
-        code = order_code(stick.id)
-        await session.commit()
-    await callback.answer("Списал")
-    if callback.message is None:
-        return
-    note = f"Списана. Клюшка {code}."
-    if callback.message.photo:
-        await callback.message.edit_caption(caption=note, reply_markup=None)
-        return
-    await callback.message.edit_text(note, reply_markup=None)
-
-
-@router.callback_query(ShopCB.filter(F.action == "woff_no"))
-async def cancel_used_writeoff(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.answer()
-    if callback.message is None:
-        return
-    if callback.message.photo:
-        await callback.message.edit_caption(caption="Не списал.", reply_markup=None)
-        await callback.message.answer("Сервис", reply_markup=service_menu())
-        return
-    await callback.message.edit_text("Сервис", reply_markup=service_menu())
 
 
 def _journal_label(stick_id: int, kind: str, grip: str, *, sale: bool) -> str:
