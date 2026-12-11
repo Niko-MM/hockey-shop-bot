@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem
+from services.import_schema import STANDARD
 
 # Заголовки разделов. Тот же текст, что на кнопках меню.
 SECTION_TITLES = {
@@ -60,13 +61,32 @@ def _group(items: list[StockItem], identify) -> list[tuple[int, str, int]]:
 
 
 def _picked_title(item: StockItem, selection: Selection) -> str:
-    """Модель и уже выбранные значения в порядке selection.picked."""
-    parts = [item.model_name]
+    """Модель и уже выбранные значения в порядке selection.picked.
+
+    «Стандарт» — пустая модель или цвет в листе, покупатель его не видит.
+    """
+    parts = []
+    if item.model_name != STANDARD:
+        parts.append(item.model_name)
     for attr_id, _value_id in selection.picked:
         slot = item.values.get(attr_id)
-        if slot is not None:
+        if slot is not None and slot[2] != STANDARD:
             parts.append(slot[2])
     return " · ".join(parts)
+
+
+def _category_label(selection: Selection, items: list[StockItem]) -> str:
+    """Имя выбранной категории. В разделе клюшек остаётся заголовок раздела."""
+    if selection.section != "sticks" and selection.category_id is not None:
+        return items[0].category_name
+    return _section_title(selection)
+
+
+def _sentence(title: str, ask: str) -> str:
+    """«JetSpeed. Какой флекс?». Пустой заголовок — только сам вопрос."""
+    if not title:
+        return ask
+    return f"{title}. {ask}"
 
 
 class Step(ABC):
@@ -136,9 +156,7 @@ class BrandStep(Step):
     def question(self, selection: Selection, items: list[StockItem]) -> str:
         if not items:
             return empty_text(selection.section)
-        if selection.section == "gear" and selection.category_id is not None:
-            return f"{items[0].category_name}. Какая фирма?"
-        return f"{_section_title(selection)}. Какая фирма?"
+        return f"{_category_label(selection, items)}. Какая фирма?"
 
     def options(self, items: list[StockItem]) -> list[Option]:
         rows = _group(items, lambda item: (item.brand_id, item.brand_name))
@@ -159,9 +177,7 @@ class ModelStep(Step):
         if not items:
             return empty_text(selection.section)
         brand = items[0].brand_name
-        if selection.section == "gear":
-            return f"{items[0].category_name} · {brand}. Какая модель?"
-        return f"{_section_title(selection)} · {brand}. Какая модель?"
+        return f"{_category_label(selection, items)} · {brand}. Какая модель?"
 
     def options(self, items: list[StockItem]) -> list[Option]:
         rows = _group(items, lambda item: (item.model_id, item.model_name))
@@ -190,7 +206,7 @@ class AttributeStep(Step):
         if not items:
             return empty_text(selection.section)
         ask = _ASK.get(self.attr_name, f"{self.attr_name}?")
-        return f"{_picked_title(items[0], selection)}. {ask}"
+        return _sentence(_picked_title(items[0], selection), ask)
 
     def options(self, items: list[StockItem]) -> list[Option]:
         rows = _group(items, self._value)
@@ -232,9 +248,8 @@ class QtyStep(Step):
         if not items:
             return empty_text(selection.section)
         title = _picked_title(items[0], selection)
-        if selection.section == "sticks":
-            return f"{title}. Сколько клюшек?"
-        return f"{title}. Сколько?"
+        ask = "Сколько клюшек?" if selection.section == "sticks" else "Сколько?"
+        return _sentence(title, ask)
 
     def options(self, items: list[StockItem]) -> list[Option]:
         free = sum(item.free for item in items)

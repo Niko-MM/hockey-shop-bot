@@ -8,6 +8,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto
 from services.catalog.selection import Selection
 from services.catalog.steps import empty_text
 from services.catalog.stock import StockItem
+from services.import_schema import STANDARD
 from utils.money import format_money
 
 
@@ -29,14 +30,20 @@ class ProductCard:
 
         Сумма считается по порядку списка: сначала ранние партии, пока не наберётся qty.
         Фото — file_id модели. Поля — в том порядке, в каком их отдал остаток.
+        Модель и значение «Стандарт» в текст не попадают.
         """
         chosen = [item for item in items if selection.matches(item)]
         if not chosen:
             return cls(empty_text(selection.section), None, "")
         head = chosen[0]
-        lines = [f"{head.brand_name} · {head.model_name}"]
+        title = head.brand_name
+        if head.model_name != STANDARD:
+            title = f"{head.brand_name} · {head.model_name}"
+        lines = [title]
         lines.extend(
-            f"{name}: {value}" for _value_id, name, value in head.values.values()
+            f"{name}: {value}"
+            for _value_id, name, value in head.values.values()
+            if value != STANDARD
         )
         lines.append(format_money(_total(chosen, selection.qty)))
         body = "\n".join(lines)
