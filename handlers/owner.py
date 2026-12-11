@@ -2,8 +2,8 @@
 
 import asyncio
 
-from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, MessageOriginUser, User
 from sqlalchemy import select
@@ -412,6 +412,7 @@ async def save_new_admin(
     message: Message,
     state: FSMContext,
     session: AsyncSession,
+    bot: Bot,
 ) -> None:
     actor = message.from_user
     if actor is None:
@@ -424,6 +425,14 @@ async def save_new_admin(
         await message.answer("Нужен числовой ID или пересланное сообщение.")
         return
     telegram_id, name, username = person
+    if _forwarded_user(message) is None:
+        try:
+            chat = await bot.get_chat(telegram_id)
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        else:
+            name = (chat.full_name or "").strip()[:200] or str(telegram_id)
+            username = chat.username or None
     if settings.is_owner(telegram_id):
         await message.answer("Это ID владельца. Пришли ID другого человека.")
         return
