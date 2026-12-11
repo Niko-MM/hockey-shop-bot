@@ -20,8 +20,16 @@ from db.shop_models import (
     Variant,
     VariantValue,
 )
-from repositories.catalog_writer import CatalogWriter, Change
-from services.import_schema import ImportRow, RowError, SheetSchema
+from repositories.catalog_writer import CatalogWriter, CategorySectionError, Change
+from services.import_schema import (
+    ACCESSORIES_CATEGORY,
+    STANDARD,
+    STICKS_CATEGORY,
+    ImportRow,
+    RowError,
+    SheetSchema,
+    canonical_category,
+)
 from utils.sheet import iter_sheet_rows
 
 
@@ -80,19 +88,27 @@ class SheetImporter:
         errors: list[RowError] = []
         changes: list[str] = []
         seen: set[int] = set()
+        # Вариант → номер строки с ошибкой разбора. Обнуление этот вариант пропускает.
+        protected: dict[int, int] = {}
 
         for row_num, cells in rows:
             parsed = self._schema.parse_row(row_num, cells)
             if isinstance(parsed, RowError):
                 errors.append(parsed)
+                await self._protect_failed_row(cells, row_num, protected)
                 continue
             for row in parsed:
-                await self._writer.ensure_category(
-                    row.category,
-                    self._schema.section,
-                    tuple(row.attributes),
-                )
-                result = await self._writer.upsert(row)
+                # Чужой раздел — ошибка этой строки. Остальные строки листа пишутся дальше.
+                try:
+                    await self._writer.ensure_category(
+                        row.category,
+                        self._schema.section,
+                        tuple(row.attributes),
+                    )
+                    result = await self._writer.upsert(row)
+                except CategorySectionError as exc:
+                    errors.append(RowError(row_num, str(exc)))
+                    continue
                 variant_id = await self._variant_id(row)
                 if variant_id is not None:
                     seen.add(variant_id)
@@ -106,9 +122,79 @@ class SheetImporter:
                 elif _price_or_qty_changed(result):
                     updated += 1
 
-        zeroed = await self._zero_missing(seen, errors, changes)
+        zeroed = await self._zero_missing(seen, protected, errors, changes)
         await self._session.flush()
         return ImportPreview(created, updated, zeroed, errors, changes)
+
+    async def _protect_failed_row(
+        self,
+        cells: dict[str, str],
+        row_num: int,
+        protected: dict[int, int],
+    ) -> None:
+        """Строка не разобралась — уже лежащие варианты её модели не обнуляем."""
+        identity = self._failed_identity(cells)
+        if identity is None:
+            return
+        category_name, brand_name, model_name = identity
+        for variant_id in await self._model_variant_ids(category_name, brand_name, model_name):
+            protected.setdefault(variant_id, row_num)
+
+    def _failed_identity(self, cells: dict[str, str]) -> tuple[str, str, str] | None:
+        """Категория, фирма и модель из ячеек, когда по ним можно узнать модель.
+
+        Пустая модель формы — «Стандарт», как при успешном разборе.
+        У клюшек и аксессуаров категория одна на лист, отдельного столбца нет.
+        Нет фирмы или обязательной модели — модель не угадать.
+        """
+        brand = cells.get("фирма", "").strip()
+        if not brand:
+            return None
+
+        if "категория" in self._schema.required:
+            raw_category = cells.get("категория", "").strip()
+            if not raw_category:
+                return None
+            # Пустой необязательный столбец «модель» в каталоге называется «Стандарт».
+            model = cells.get("модель", "").strip() or STANDARD
+            return canonical_category(raw_category), brand, model
+
+        if "наименование" in self._schema.required:
+            name = cells.get("наименование", "").strip()
+            if not name:
+                return None
+            return ACCESSORIES_CATEGORY, brand, name
+
+        if self._schema.section != "sticks":
+            return None
+        model = cells.get("модель", "").strip()
+        if not model:
+            return None
+        return STICKS_CATEGORY, brand, model
+
+    async def _model_variant_ids(
+        self,
+        category_name: str,
+        brand_name: str,
+        model_name: str,
+    ) -> list[int]:
+        category = await self._writer.find_category(category_name)
+        if category is None:
+            return []
+        brand = await self._session.scalar(select(Brand).where(Brand.name == brand_name))
+        if brand is None:
+            return []
+        model = await self._session.scalar(
+            select(ProductModel).where(
+                ProductModel.category_id == category.id,
+                ProductModel.brand_id == brand.id,
+                ProductModel.name == model_name,
+            )
+        )
+        if model is None:
+            return []
+        found = await self._session.scalars(select(Variant.id).where(Variant.model_id == model.id))
+        return list(found)
 
     async def _variant_id(self, row: ImportRow) -> int | None:
         """Вариант, который строка листа уже нашла или только что создала.
@@ -116,7 +202,7 @@ class SheetImporter:
         Нужен, чтобы обнуление не задело позицию, которая в листе есть,
         даже если upsert остановила защита брони.
         """
-        category = await self._session.scalar(select(Category).where(Category.name == row.category))
+        category = await self._writer.find_category(row.category)
         if category is None:
             return None
         brand = await self._session.scalar(select(Brand).where(Brand.name == row.brand))
@@ -161,13 +247,15 @@ class SheetImporter:
     async def _zero_missing(
         self,
         seen: set[int],
+        protected: dict[int, int],
         errors: list[RowError],
         changes: list[str],
     ) -> int:
         """Остаток партий раздела, которых нет на листе, становится 0.
 
         Партию оставляем: на неё ссылаются брони. Ниже числа waiting не опускаем —
-        ту же границу держит upsert.
+        ту же границу держит upsert. Вариант из protected на листе был, но строка
+        не разобралась: остаток прежний, в ошибки пишем номер этой строки.
         """
         stmt = (
             select(ShopBatch)
@@ -187,6 +275,11 @@ class SheetImporter:
         zeroed = 0
         for batch in batches:
             if batch.remaining_quantity == 0:
+                continue
+            if batch.variant_id in protected:
+                row_num = protected[batch.variant_id]
+                label = await self._variant_label(batch.variant_id)
+                errors.append(RowError(row_num, f"{label}: не изменено: ошибка в строке {row_num}"))
                 continue
             held = await self._waiting(batch.id)
             label = await self._variant_label(batch.variant_id)

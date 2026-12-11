@@ -16,7 +16,7 @@ from db.shop_models import (
     Variant,
 )
 from repositories.catalog_writer import CatalogWriter
-from services.import_schema import ImportRow, RowError, SticksSchema
+from services.import_schema import GearSchema, ImportRow, RowError, SticksSchema
 from services.sheet_import import ImportPreview, SheetImporter
 
 pytestmark = pytest.mark.asyncio
@@ -61,6 +61,10 @@ def _stick(
 
 def _importer(session, city: ShopCity) -> SheetImporter:
     return SheetImporter(SticksSchema("1"), CatalogWriter(session, city))
+
+
+def _gear_importer(session, city: ShopCity) -> SheetImporter:
+    return SheetImporter(GearSchema("1"), CatalogWriter(session, city))
 
 
 async def _stock(session) -> list[tuple]:
@@ -230,3 +234,129 @@ async def test_apply_keeps_remaining_when_waiting_reservation_blocks_zero(shop_s
     assert saved is not None
     assert saved.remaining_quantity == 3
     assert await shop_session.get(Variant, jet.variant_id) is not None
+
+
+TYPO_PRICE = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,Flylite,левый,70,P92,белый,2,девять
+CCM,Jetspeed,правый,85,P28,чёрный,3,15000
+"""
+
+FLY_WHITE = "Bauer Flylite, Хват левый, Загиб P92, Флекс 70, Цвет белый"
+FLY_BLACK = "Bauer Flylite, Хват левый, Загиб P92, Флекс 70, Цвет чёрный"
+
+BLANK_MODEL = """\
+Категория,Фирма,Модель,Размер,Количество,Цена продажи
+Шлемы,Bauer,,L,1,abc
+"""
+
+GEAR_ACCESSORIES = """\
+Категория,Фирма,Модель,Размер,Количество,Цена продажи
+Аксессуары,CCM,Лента,L,1,500
+"""
+
+GEAR_FOREIGN_SECTION = """\
+Категория,Фирма,Модель,Размер,Количество,Цена продажи
+Гамаши,Bauer,Pro,L,1,3000
+Перчатки,CCM,Tacks,10,2,7000
+"""
+
+
+async def test_price_typo_keeps_every_variant_of_the_model(shop_session):
+    city = await _seed(shop_session)
+    await CatalogWriter(shop_session, city).upsert(
+        _stick("Bauer", "Flylite", "левый", "70", "чёрный", "P92", 5, 11000)
+    )
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(TYPO_PRICE)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 0
+    assert result.errors == [
+        RowError(2, "непонятная цена «девять»"),
+        RowError(2, f"{FLY_WHITE}: не изменено: ошибка в строке 2"),
+        RowError(2, f"{FLY_BLACK}: не изменено: ошибка в строке 2"),
+    ]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
+        ("Клюшки", "sticks", "Bauer", "Flylite", 5, 5, 11000),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
+    ]
+
+
+async def test_blank_model_price_typo_keeps_standard(shop_session):
+    city = await _seed(shop_session)
+    await CatalogWriter(shop_session, city).upsert(
+        ImportRow(
+            category="Шлемы",
+            brand="Bauer",
+            model="Стандарт",
+            attributes={"Размер": "L"},
+            quantity=6,
+            price=4000,
+        )
+    )
+    await shop_session.flush()
+
+    result = await _gear_importer(shop_session, city).apply(BLANK_MODEL)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 1
+    assert result.errors == [
+        RowError(2, "непонятная цена «abc»"),
+        RowError(2, "Bauer Стандарт, Размер L: не изменено: ошибка в строке 2"),
+    ]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 0, 2, 14000),
+        ("Шлемы", "gear", "Bauer", "Стандарт", 6, 6, 4000),
+    ]
+
+
+async def test_accessories_row_on_gear_sheet_keeps_sticks(shop_session):
+    city = await _seed(shop_session)
+
+    result = await _gear_importer(shop_session, city).apply(GEAR_ACCESSORIES)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 1
+    assert result.errors == [
+        RowError(2, "категория «Аксессуары» относится к другому разделу"),
+    ]
+    assert await _stock(shop_session) == [
+        ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
+        ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 0, 2, 14000),
+    ]
+    section = await shop_session.scalar(
+        select(Category.section).where(Category.name == "Аксессуары")
+    )
+    assert section == "accessories"
+
+
+async def test_category_section_error_skips_row_and_imports_the_rest(shop_session):
+    city = await _seed(shop_session)
+    await CatalogWriter(shop_session, city).ensure_category("Гамаши", "accessories", ())
+    await shop_session.flush()
+
+    result = await _gear_importer(shop_session, city).apply(GEAR_FOREIGN_SECTION)
+
+    assert result.created_count == 1
+    assert result.updated_count == 0
+    assert result.errors == [
+        RowError(2, "категория «Гамаши» относится к разделу «accessories»"),
+    ]
+    section = await shop_session.scalar(select(Category.section).where(Category.name == "Гамаши"))
+    assert section == "accessories"
+    saved = await _batch(shop_session, "Tacks")
+    assert saved.remaining_quantity == 2
+    fly = await _batch(shop_session, "Flylite")
+    jet = await _batch(shop_session, "Jetspeed")
+    assert fly.remaining_quantity == 4
+    assert jet.remaining_quantity == 3
