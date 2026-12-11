@@ -1,6 +1,6 @@
 """Шаги витрины: вопрос, кнопки и запись выбора.
 
-Один шаг — один вопрос покупателю. Кнопки считают свободные штуки.
+Один шаг — один вопрос покупателю. На кнопке имя, без числа штук.
 Флекс идёт числом, остальные имена — по алфавиту.
 """
 
@@ -44,15 +44,6 @@ def empty_text(section: str) -> str:
 
 def _section_title(selection: Selection) -> str:
     return SECTION_TITLES.get(selection.section, "Каталог")
-
-
-def _label(name: str, qty: int) -> str:
-    return f"{name} · {qty}"
-
-
-def _option_name(option: Option) -> str:
-    name, _sep, _qty = option.title.partition(" · ")
-    return name
 
 
 def _group(items: list[StockItem], identify) -> list[tuple[int, str, int]]:
@@ -106,11 +97,11 @@ class Step(ABC):
         """Ответ уже записан."""
 
     def sort_key(self, option: Option) -> tuple:
-        """Порядок кнопок. Имя без числа штук, затем id."""
-        return (_option_name(option).casefold(), option.id)
+        """Порядок кнопок. Полное имя, затем id."""
+        return (option.title.casefold(), option.id)
 
     def _options(self, rows: list[tuple[int, str, int]]) -> list[Option]:
-        built = [Option(item_id, _label(name, qty)) for item_id, name, qty in rows]
+        built = [Option(item_id, name) for item_id, name, _qty in rows]
         built.sort(key=self.sort_key)
         return built
 
@@ -209,13 +200,12 @@ class AttributeStep(Step):
         return any(attr_id == self.attr_id for attr_id, _value_id in selection.picked)
 
     def sort_key(self, option: Option) -> tuple:
-        name = _option_name(option)
         if self.attr_name == "Флекс":
-            number = _flex_number(name)
+            number = _flex_number(option.title)
             if number is not None:
                 return (0, number, option.id)
-            return (1, name.casefold(), option.id)
-        return (name.casefold(), option.id)
+            return (1, option.title.casefold(), option.id)
+        return (option.title.casefold(), option.id)
 
     def _value(self, item: StockItem) -> tuple[int, str] | None:
         slot = item.values.get(self.attr_id)

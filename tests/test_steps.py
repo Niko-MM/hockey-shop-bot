@@ -1,4 +1,4 @@
-"""Шаги витрины: кнопки группируют штуки, флекс идёт числом."""
+"""Шаги витрины: кнопки без числа штук, флекс идёт числом."""
 
 from services.catalog.selection import Selection
 from services.catalog.steps import AttributeStep, BrandStep, ModelStep, QtyStep
@@ -23,8 +23,8 @@ def _item(**overrides) -> StockItem:
     return StockItem(**data)
 
 
-def test_options_group_and_count_pieces():
-    """Одинаковая фирма и модель — одна кнопка, free суммируется. Чужие остаются отдельно."""
+def test_options_group_without_quantity():
+    """Одинаковая фирма — одна кнопка без « · N». Партия с free=0 кнопки не даёт."""
     items = [
         _item(batch_id=1, free=2),
         _item(batch_id=2, free=3),
@@ -36,16 +36,25 @@ def test_options_group_and_count_pieces():
             model_name="Flylite",
             free=4,
         ),
+        _item(
+            batch_id=4,
+            brand_id=3,
+            brand_name="Warrior",
+            model_id=12,
+            model_name="Covert",
+            free=0,
+        ),
     ]
 
     brands = BrandStep().options(items)
     assert [(option.id, option.title) for option in brands] == [
-        (2, "Bauer · 4"),
-        (1, "CCM · 5"),
+        (2, "Bauer"),
+        (1, "CCM"),
     ]
+    assert all(" · " not in option.title for option in brands)
 
     models = ModelStep().options(items[:2])
-    assert [(option.id, option.title) for option in models] == [(10, "JetSpeed · 5")]
+    assert [(option.id, option.title) for option in models] == [(10, "JetSpeed")]
 
 
 def test_flex_options_sort_as_numbers():
@@ -64,12 +73,12 @@ def test_flex_options_sort_as_numbers():
     options = flex.options(items)
 
     assert [option.title for option in options] == [
-        "65 · 1",
-        "70 · 4",
-        "75 · 1",
-        "85 · 1",
-        "100 · 1",
-        "70/75 · 1",
+        "65",
+        "70",
+        "75",
+        "85",
+        "100",
+        "70/75",
     ]
     assert flex.question(Selection(section="sticks"), items) == "JetSpeed. Какой флекс?"
 
@@ -84,9 +93,22 @@ def test_other_attribute_sorts_by_name():
     ]
 
     assert [(option.id, option.title) for option in grip.options(items)] == [
-        (31, "Левый · 1"),
-        (30, "Правый · 6"),
+        (31, "Левый"),
+        (30, "Правый"),
     ]
+
+
+def test_model_with_separator_sorts_by_full_name():
+    """«A · B» сортируется целиком: кусок до « · » и меньший id порядок не переставляют."""
+    items = [
+        _item(batch_id=1, model_id=1, model_name="A · Z", free=1),
+        _item(batch_id=2, model_id=2, model_name="A · B", free=2),
+    ]
+
+    models = ModelStep().options(items)
+
+    assert [option.title for option in models] == ["A · B", "A · Z"]
+    assert [option.id for option in models] == [2, 1]
 
 
 def test_apply_marks_step_done():
