@@ -314,9 +314,9 @@ def _with_share(part: int, whole: int) -> str:
 
 def _process_line(minutes: float | None) -> str:
     if minutes is None:
-        return "⏱ Среднее время обработки: —"
+        return "⏱ Среднее время обработки заявки: —"
     total = max(0, int(round(minutes)))
     if total < 60:
         return f"⏱ Среднее время обработки заявки: {total} мин"
     hours, mins = divmod(total, 60)
-    return f"⏱ Среднее время обработки: {hours} ч {mins} мин"
+    return f"⏱ Среднее время обработки заявки: {hours} ч {mins} мин"
