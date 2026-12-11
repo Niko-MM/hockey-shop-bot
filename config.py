@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -30,6 +31,7 @@ class Settings(BaseSettings):
     sheet_gid_accessories: str = ""
     admin_chat: str = ""
     seller_chat: str = ""
+    shop_tz: str = "Europe/Moscow"
 
     @field_validator("admin_ids", "owner_ids", mode="before")
     @classmethod
@@ -43,6 +45,10 @@ class Settings(BaseSettings):
         if not token:
             raise ValueError("BOT_TOKEN пустой. Заполни его в файле .env")
         return token
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.shop_tz)
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.admin_ids
