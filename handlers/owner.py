@@ -17,6 +17,7 @@ from keyboards.owner import (
     admins_keyboard,
     cabinet_menu,
     categories_keyboard,
+    category_card_keyboard,
     category_delete_keyboard,
     import_confirm_keyboard,
     import_sections_keyboard,
@@ -25,7 +26,13 @@ from keyboards.owner import (
     photo_models_keyboard,
 )
 from repositories.admins import AdminRepository
-from repositories.catalog_admin import CatalogAdmin, CategoryInUseError, CategoryView
+from repositories.catalog_admin import (
+    CatalogAdmin,
+    CategoryCard,
+    CategoryInUseError,
+    CategoryProtectedError,
+    CategoryView,
+)
 from repositories.catalog_writer import CatalogWriter
 from services.import_schema import AccessoriesSchema, GearSchema, SticksSchema
 from services.sheet_import import ImportPreview, SheetImporter
@@ -42,6 +49,15 @@ _MAX_TELEGRAM_ID = 2**63 - 1
 _ASK_ADMIN = "Пришли числовой ID или перешли сообщение будущего админа."
 _SHEET_NOT_CONFIGURED = "Лист не настроен в .env"
 _ERROR_LIMIT = 10
+_CATEGORY_LEGEND = (
+    "🟢 видна · ⚪️ скрыта · ⚫️ видна, но без остатка — покупатель её не увидит"
+)
+_CATEGORY_NOTE = (
+    "Скрыть — товары, брони и история остаются, покупатель перестаёт видеть категорию; "
+    "вернуть — одной кнопкой. Удалить — стирает модели, остатки и фото навсегда; "
+    "можно только если по категории не было броней."
+)
+_STICKS_HIDE_WARNING = "Покупатель увидит «Клюшки. Пока нет»."
 
 # extra кнопки совпадает с ключом: схема, поле gid в настройках, подпись в отчёте.
 _SECTIONS = {
@@ -49,6 +65,7 @@ _SECTIONS = {
     "gear": (GearSchema, "sheet_gid_gear", "Форма"),
     "accessories": (AccessoriesSchema, "sheet_gid_accessories", "Аксессуары"),
 }
+_SECTION_ORDER = {key: index for index, key in enumerate(_SECTIONS)}
 
 
 def _admin_label(admin: ShopAdmin) -> str:
@@ -152,20 +169,89 @@ async def _show_text(
         await message.answer(text, reply_markup=markup)
 
 
+def _section_title(section: str) -> str:
+    spec = _SECTIONS.get(section)
+    if spec is None:
+        return section or "Каталог"
+    return spec[2]
+
+
+def _category_line(row: CategoryView) -> str:
+    if row.is_hidden:
+        return f"⚪️ {row.name} · скрыта"
+    if row.free_count > 0:
+        return f"🟢 {row.name} · {row.free_count} шт"
+    return f"⚫️ {row.name} · пусто"
+
+
 def _categories_text(rows: list[CategoryView]) -> str:
     if not rows:
         return "Категорий пока нет."
-    lines = ["Категории", ""]
-    for row in rows:
-        mark = "скрыта" if row.is_hidden else "✓"
-        lines.append(f"{mark} {row.name} · моделей {row.model_count} · свободно {row.free_count}")
+    ordered = sorted(rows, key=lambda row: _SECTION_ORDER.get(row.section, len(_SECTION_ORDER)))
+    lines = ["Категории", "", _CATEGORY_LEGEND, ""]
+    current = None
+    for row in ordered:
+        if row.section != current:
+            if current is not None:
+                lines.append("")
+            current = row.section
+            lines.append(_section_title(row.section))
+        lines.append(_category_line(row))
+    lines.append("")
+    lines.append("Нажмите на категорию")
     return "\n".join(lines)
+
+
+def _visibility(card: CategoryCard) -> str:
+    if card.is_hidden:
+        return "⚪️ скрыта"
+    if card.free_count > 0:
+        return "🟢 видна"
+    return "⚫️ видна, но без остатка"
+
+
+def _card_text(card: CategoryCard) -> str:
+    lines = [
+        card.name,
+        _visibility(card),
+        f"Раздел: {_section_title(card.section)}",
+        "",
+        f"Моделей: {card.model_count}, из них с фото: {card.models_with_photo}",
+        f"Вариантов: {card.variant_count}",
+        f"Свободно: {card.free_count}",
+        f"В бронях: {card.held_count}",
+        f"Броней всего: {card.reservation_count}, продано: {card.sold_count}",
+        "",
+        _CATEGORY_NOTE,
+    ]
+    if card.name == "Клюшки":
+        lines.extend(["", _STICKS_HIDE_WARNING])
+    if card.delete_block:
+        lines.extend(["", f"Удалить нельзя: {card.delete_block}"])
+    return "\n".join(lines)
+
+
+def _delete_text(card: CategoryCard) -> str:
+    return "\n".join(
+        [
+            f"Удалить «{card.name}» навсегда?",
+            "",
+            "Пропадёт:",
+            f"моделей: {card.model_count}",
+            f"вариантов: {card.variant_count}",
+            f"штук: {card.free_count + card.held_count}",
+            f"фото: {card.models_with_photo}",
+        ]
+    )
 
 
 async def _categories_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]:
     rows = await CatalogAdmin(session).categories()
-    keyboard_rows = [(row.id, row.name, row.is_hidden) for row in rows]
-    return _categories_text(rows), categories_keyboard(keyboard_rows)
+    return _categories_text(rows), categories_keyboard(rows)
+
+
+def _card_view(card: CategoryCard) -> tuple[str, InlineKeyboardMarkup]:
+    return _card_text(card), category_card_keyboard(card)
 
 
 async def _photo_categories_view(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]:
@@ -404,6 +490,29 @@ async def show_categories(
     await _show_text(message, text, markup, edit=True)
 
 
+@router.callback_query(OwnerCB.filter(F.action == "cat"))
+async def show_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    message = callback.message
+    card = await CatalogAdmin(session).category_card(callback_data.item_id)
+    if card is None:
+        await callback.answer("Этой категории уже нет.", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = await _categories_view(session)
+            await _show_text(message, text, markup, edit=True)
+        return
+    await callback.answer()
+    if not isinstance(message, Message):
+        return
+    text, markup = _card_view(card)
+    await _show_text(message, text, markup, edit=True)
+
+
 @router.callback_query(OwnerCB.filter(F.action.in_({"cat_hide", "cat_show"})))
 async def toggle_category(
     callback: CallbackQuery,
@@ -413,12 +522,23 @@ async def toggle_category(
 ) -> None:
     await state.clear()
     hidden = callback_data.action == "cat_hide"
-    await CatalogAdmin(session).set_hidden(callback_data.item_id, hidden)
-    await callback.answer("Скрыл" if hidden else "Показал")
+    admin = CatalogAdmin(session)
+    await admin.set_hidden(callback_data.item_id, hidden)
+    card = await admin.category_card(callback_data.item_id)
     message = callback.message
+    if card is None:
+        await callback.answer("Этой категории уже нет.", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = await _categories_view(session)
+            await _show_text(message, text, markup, edit=True)
+        return
+    if hidden and card.name == "Клюшки":
+        await callback.answer(_STICKS_HIDE_WARNING, show_alert=True)
+    else:
+        await callback.answer("Скрыл" if hidden else "Показал")
     if not isinstance(message, Message):
         return
-    text, markup = await _categories_view(session)
+    text, markup = _card_view(card)
     await _show_text(message, text, markup, edit=True)
 
 
@@ -431,23 +551,26 @@ async def ask_delete_category(
 ) -> None:
     await state.clear()
     message = callback.message
-    category = await session.get(Category, callback_data.item_id)
-    if category is None:
+    card = await CatalogAdmin(session).category_card(callback_data.item_id)
+    if card is None:
         await callback.answer("Этой категории уже нет.", show_alert=True)
         if isinstance(message, Message):
             text, markup = await _categories_view(session)
             await _show_text(message, text, markup, edit=True)
         return
+    if not card.can_delete:
+        if not isinstance(message, Message):
+            await callback.answer(card.delete_block or "Удалить нельзя.", show_alert=True)
+            return
+        await callback.answer()
+        text, markup = _card_view(card)
+        await _show_text(message, text, markup, edit=True)
+        return
     if not isinstance(message, Message):
-        await callback.answer(f"Удалить «{category.name}»?", show_alert=True)
+        await callback.answer(_delete_text(card), show_alert=True)
         return
     await callback.answer()
-    await _show_text(
-        message,
-        f"Удалить категорию «{category.name}»? Модели и остатки пропадут.",
-        category_delete_keyboard(category.id),
-        edit=True,
-    )
+    await _show_text(message, _delete_text(card), category_delete_keyboard(card.id), edit=True)
 
 
 @router.callback_query(OwnerCB.filter(F.action == "cat_ok"))
@@ -461,12 +584,17 @@ async def confirm_delete_category(
     message = callback.message
     try:
         await CatalogAdmin(session).delete_category(callback_data.item_id)
-    except CategoryInUseError as exc:
+    except (CategoryInUseError, CategoryProtectedError) as exc:
         if not isinstance(message, Message):
             await callback.answer(str(exc), show_alert=True)
             return
         await callback.answer()
-        text, markup = await _categories_view(session)
+        card = await CatalogAdmin(session).category_card(callback_data.item_id)
+        if card is None:
+            text, markup = await _categories_view(session)
+            await _show_text(message, f"{exc}\n\n{text}", markup, edit=True)
+            return
+        text, markup = _card_view(card)
         await _show_text(message, f"{exc}\n\n{text}", markup, edit=True)
         return
     await callback.answer("Удалил")
