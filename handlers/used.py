@@ -56,6 +56,7 @@ from keyboards.menu import (
     repaired_kind_menu,
 )
 from repositories.orders import OrdersRepository
+from services.order_code import allocate, order_code
 from services.order_notices import NoticeUpdater, closed_stamp
 from keyboards.service import service_menu
 from services.checkout import CheckoutText
@@ -243,6 +244,7 @@ async def save_used(callback: CallbackQuery, state: FSMContext) -> None:
     photos = photos[index:] + photos[:index]
     async with shop_session_maker() as session:
         stick = UsedStick(
+            id=await allocate(session, "used"),
             kind=str(kind),
             grip=str(grip),
             price=Decimal("0"),
@@ -259,7 +261,7 @@ async def save_used(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     if callback.message:
         await callback.message.edit_caption(
-            caption=f"{callback.message.caption}\n\nВ колоде. Номер {stick_code(stick_id)}.",
+            caption=f"{callback.message.caption}\n\nВ колоде. Номер {order_code(stick_id)}.",
             reply_markup=None,
         )
         await callback.message.answer("Сохранил.", reply_markup=await _reply_menu(callback.from_user))
@@ -274,10 +276,6 @@ async def cancel_used(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.answer(SWITCH_TEXT, reply_markup=await _reply_menu(callback.from_user))
 
 
-def stick_code(stick_id: int) -> str:
-    return f"{stick_id:04d}"
-
-
 async def _swap_status(session, stick_id: int, old: str, new: str) -> bool:
     """Меняет статус, только если он всё ещё old. Из двух одновременных нажатий проходит одно."""
     result = await session.execute(
@@ -290,7 +288,7 @@ async def _swap_status(session, stick_id: int, old: str, new: str) -> bool:
 
 def _deck_caption(stick: UsedStick) -> str:
     grip = GRIP_LABELS.get(stick.grip, stick.grip)
-    text = f"Клюшка {stick_code(stick.id)}\nХват: {grip}\n\n{stick.description}"
+    text = f"Клюшка {order_code(stick.id)}\nХват: {grip}\n\n{stick.description}"
     return text[:1024]
 
 
@@ -462,7 +460,7 @@ def _used_order_text(stick: UsedStick, buyer: str, nick: str) -> str:
     kind = KIND_LABELS.get(stick.kind, stick.kind)
     grip = GRIP_LABELS.get(stick.grip, stick.grip).lower()
     description = stick.description.strip()
-    lines = [f"Клюшка {stick_code(stick.id)}", "", f"{kind} · {grip} хват"]
+    lines = [f"Клюшка {order_code(stick.id)}", "", f"{kind} · {grip} хват"]
     if description:
         lines.extend(["", description])
     lines.extend(["", f"Покупатель: {buyer}", f"Ник: {nick}"])
@@ -471,7 +469,7 @@ def _used_order_text(stick: UsedStick, buyer: str, nick: str) -> str:
 
 def _client_lines(stick: UsedStick) -> list[str]:
     grip = GRIP_LABELS.get(stick.grip, stick.grip)
-    lines = [f"Клюшка {stick_code(stick.id)}", f"Хват: {grip}"]
+    lines = [f"Клюшка {order_code(stick.id)}", f"Хват: {grip}"]
     description = stick.description.strip()
     if description:
         lines.append(description)
@@ -479,9 +477,9 @@ def _client_lines(stick: UsedStick) -> list[str]:
 
 
 async def _send_client_card(
-    message: Message, stick: UsedStick, order_id: int, reply_markup=None
+    message: Message, stick: UsedStick, code: str, reply_markup=None
 ) -> bool:
-    caption = CheckoutText.accepted_caption(_client_lines(stick), order_id)
+    caption = CheckoutText.accepted_caption(_client_lines(stick), code)
     photos = stick.photos[:10]
     if not photos:
         await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
@@ -648,9 +646,11 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
         session.expunge(stick)
     await _notify_used_admins(message.bot, stick_id, order_id, order, file_ids)
     await _delete_deck(message.bot, message.chat.id, data)
-    placed = await _send_client_card(message, stick, order_id, reply_markup=buyer_menu())
+    placed = await _send_client_card(
+        message, stick, order_code(stick.id), reply_markup=buyer_menu()
+    )
     await message.answer(
-        CheckoutText.template(f"Клюшка #{stick_code(stick.id)}"),
+        CheckoutText.template(f"{order_code(stick.id)} · Клюшка"),
         parse_mode="HTML",
     )
     await state.set_data({})
@@ -723,7 +723,7 @@ async def take_writeoff_number(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer("Нет доступа.", reply_markup=buyer_menu())
         return
-    raw = (message.text or "").strip()
+    raw = (message.text or "").strip().lstrip("#")
     if not raw.isdigit():
         await message.answer("Номер как 0001.")
         return
@@ -738,10 +738,10 @@ async def take_writeoff_number(message: Message, state: FSMContext) -> None:
             await message.answer("Такого номера нет.")
             return
         if stick.status == UsedStickStatus.RESERVED:
-            await message.answer(f"Клюшка {stick_code(stick.id)} в брони. Сначала отмени бронь.")
+            await message.answer(f"Клюшка {order_code(stick.id)} в брони. Сначала отмени бронь.")
             return
         if stick.status != UsedStickStatus.AVAILABLE:
-            await message.answer(f"Клюшка {stick_code(stick.id)} уже не в колоде.")
+            await message.answer(f"Клюшка {order_code(stick.id)} уже не в колоде.")
             return
         session.expunge(stick)
     await state.clear()
@@ -771,7 +771,7 @@ async def confirm_used_writeoff(callback: CallbackQuery, callback_data: ShopCB) 
         ):
             await callback.answer("Уже не в колоде", show_alert=True)
             return
-        code = stick_code(stick.id)
+        code = order_code(stick.id)
         await session.commit()
     await callback.answer("Списал")
     if callback.message is None:
@@ -800,7 +800,7 @@ def _journal_label(stick_id: int, kind: str, grip: str, *, sale: bool) -> str:
     title = "Продажа" if sale else "Добавил"
     return (
         f"{title} · {KIND_LABELS.get(kind, kind)} · "
-        f"{GRIP_LABELS.get(grip, grip)} · #{stick_code(stick_id)}"
+        f"{GRIP_LABELS.get(grip, grip)} · {order_code(stick_id)}"
     )
 
 
