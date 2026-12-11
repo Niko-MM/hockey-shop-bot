@@ -567,9 +567,7 @@ async def test_shop_title_skips_standard_model_and_values(shop_session):
     category = await shop_session.scalar(select(Category).where(Category.name == "Термо"))
     assert category is not None
     size = await _attribute(shop_session, category.id, "Размер")
-    color = CategoryAttribute(category_id=category.id, name="Цвет", position=1)
-    shop_session.add(color)
-    await shop_session.flush()
+    color = await _attribute(shop_session, category.id, "Цвет")
     model = ProductModel(category_id=category.id, brand_id=brand.id, name="Стандарт")
     customer = Customer(telegram_id=602, name="Олег", username=None)
     shop_session.add_all([model, customer])

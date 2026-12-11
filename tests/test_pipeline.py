@@ -1,15 +1,18 @@
-"""Пайплайн: один хват пропускается, «Назад» с карточки — на последний ручной вопрос."""
+"""Пайплайн: единственный вариант выбирается сам, «Назад» — на последний ручной вопрос."""
 
 from services.catalog.pipeline import Pipeline
-from services.catalog.sections import sticks_spec
+from services.catalog.sections import gear_spec, sticks_spec
 from services.catalog.selection import Selection
 from services.catalog.steps import AttributeStep
 from services.catalog.stock import StockItem
+from services.import_schema import STANDARD
 
 GRIP = 1
 COLOR = 2
 FLEX = 3
 CURVE = 4
+GEAR_SIZE = 5
+GEAR_COLOR = 6
 
 
 class _Field:
@@ -26,6 +29,15 @@ def _spec():
             _Field(COLOR, "Цвет", 1),
             _Field(FLEX, "Флекс", 2),
             _Field(CURVE, "Загиб", 3),
+        ]
+    )
+
+
+def _gear_spec():
+    return gear_spec(
+        [
+            _Field(GEAR_SIZE, "Размер", 0),
+            _Field(GEAR_COLOR, "Цвет", 1),
         ]
     )
 
@@ -62,6 +74,120 @@ def _stick(
         free=free,
         price=15000,
     )
+
+
+def _gear(
+    *,
+    batch_id: int,
+    size: tuple[str, int],
+    color: tuple[str, int],
+    brand_id: int = 4,
+    brand_name: str = "CCM",
+    model_id: int = 8,
+    model_name: str = STANDARD,
+    free: int = 1,
+) -> StockItem:
+    return StockItem(
+        batch_id=batch_id,
+        category_id=2,
+        category_name="Термо",
+        brand_id=brand_id,
+        brand_name=brand_name,
+        model_id=model_id,
+        model_name=model_name,
+        photo_file_id=None,
+        values={
+            GEAR_SIZE: (size[1], "Размер", size[0]),
+            GEAR_COLOR: (color[1], "Цвет", color[0]),
+        },
+        free=free,
+        price=3000,
+    )
+
+
+def test_single_standard_model_is_skipped():
+    """Модель «Стандарт» одна у фирмы — шаг model в auto, спрашиваем размер."""
+    items = [
+        _gear(batch_id=1, size=("L", 10), color=("чёрный", 20)),
+        _gear(batch_id=2, size=("M", 11), color=("белый", 21)),
+        _gear(
+            batch_id=3,
+            brand_id=5,
+            brand_name="Bauer",
+            model_id=9,
+            model_name="Vapor",
+            size=("L", 10),
+            color=("чёрный", 20),
+        ),
+    ]
+    selection = Selection(section="gear")
+    selection.pick("category", 2)
+    selection.pick("brand", 4)
+
+    step = Pipeline(_gear_spec()).next_step(items, selection)
+
+    assert isinstance(step, AttributeStep)
+    assert step.attr_name == "Размер"
+    assert step.key == f"attr:{GEAR_SIZE}"
+    assert selection.model_id == 8
+    assert selection.auto == {"model"}
+    assert selection.category_id == 2
+    assert selection.brand_id == 4
+
+
+def test_single_standard_color_back_returns_to_size():
+    """Цвет «Стандарт» один — attr цвета в auto. «Назад» с карточки снова спрашивает размер."""
+    items = [
+        _gear(
+            batch_id=1,
+            model_id=8,
+            model_name="Tacks",
+            size=("L", 10),
+            color=(STANDARD, 40),
+        ),
+        _gear(
+            batch_id=2,
+            model_id=8,
+            model_name="Tacks",
+            size=("M", 11),
+            color=(STANDARD, 40),
+        ),
+        _gear(
+            batch_id=3,
+            model_id=9,
+            model_name="Vapor",
+            size=("L", 10),
+            color=("чёрный", 41),
+        ),
+    ]
+    pipeline = Pipeline(_gear_spec())
+    selection = Selection(section="gear")
+    selection.pick("category", 2)
+    selection.pick("brand", 4)
+    selection.pick("model", 8)
+
+    size = pipeline.next_step(items, selection)
+    assert isinstance(size, AttributeStep)
+    assert size.attr_name == "Размер"
+    size.apply(selection, 10)
+
+    assert pipeline.next_step(items, selection) is None
+    assert selection.qty == 1
+    assert selection.picked == [(GEAR_SIZE, 10), (GEAR_COLOR, 40)]
+    assert selection.auto == {f"attr:{GEAR_COLOR}", "qty"}
+
+    pipeline.back(selection)
+    again = pipeline.next_step(items, selection)
+
+    assert isinstance(again, AttributeStep)
+    assert again.attr_name == "Размер"
+    assert again.key == f"attr:{GEAR_SIZE}"
+    assert selection.qty == 0
+    assert selection.picked == []
+    assert selection.auto == set()
+    assert selection.category_id == 2
+    assert selection.brand_id == 4
+    assert selection.model_id == 8
 
 
 def test_single_grip_is_skipped():
