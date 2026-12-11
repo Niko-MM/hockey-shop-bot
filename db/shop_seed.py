@@ -4,19 +4,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.shop_models import Category, CategoryAttribute
 
 _STICK_FIELDS = ("Хват", "Загиб", "Флекс", "Цвет")
+_GEAR_FIELDS = ("Размер", "Цвет")
 
 # Имя, раздел и поля, которые делят остаток. Значения полей владелец заведёт сам.
 CATEGORIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Клюшки", "sticks", _STICK_FIELDS),
     ("Вратарские клюшки", "sticks", _STICK_FIELDS),
-    ("Перчатки", "gear", ("Размер", "Цвет")),
-    ("Трусы", "gear", ("Размер",)),
-    ("Термо", "gear", ("Размер",)),
-    ("Коньки", "gear", ("Размер",)),
-    ("Налокотники", "gear", ("Размер",)),
-    ("Шлемы", "gear", ("Размер",)),
-    ("Щитки", "gear", ("Размер",)),
-    ("Нагрудники", "gear", ("Размер",)),
+    ("Перчатки", "gear", _GEAR_FIELDS),
+    ("Трусы", "gear", _GEAR_FIELDS),
+    ("Термо", "gear", _GEAR_FIELDS),
+    ("Коньки", "gear", _GEAR_FIELDS),
+    ("Налокотники", "gear", _GEAR_FIELDS),
+    ("Шлемы", "gear", _GEAR_FIELDS),
+    ("Щитки", "gear", _GEAR_FIELDS),
+    ("Нагрудники", "gear", _GEAR_FIELDS),
     ("Аксессуары", "accessories", ()),
 )
 

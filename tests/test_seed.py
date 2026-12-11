@@ -1,14 +1,26 @@
-"""Сид: разделы, системные категории, вратарские."""
+"""Сид: разделы, системные категории, форма, вратарские."""
 
 import pytest
 from sqlalchemy import select
 
 from db.shop_models import Category, CategoryAttribute
 from db.shop_seed import seed_shop_categories
+from services.import_schema import CATEGORY_ALIASES
 
 pytestmark = pytest.mark.asyncio
 
 _STICK_FIELDS = ["Хват", "Загиб", "Флекс", "Цвет"]
+_GEAR_NAMES = frozenset({
+    "Шлемы",
+    "Перчатки",
+    "Трусы",
+    "Коньки",
+    "Термо",
+    "Щитки",
+    "Нагрудники",
+    "Налокотники",
+})
+_GEAR_FIELDS = [("Размер", 0), ("Цвет", 1)]
 
 
 async def _category(session, name: str) -> Category:
@@ -26,6 +38,15 @@ async def _fields(session, category_id: int) -> list[str]:
     return list(rows)
 
 
+async def _field_positions(session, category_id: int) -> list[tuple[str, int]]:
+    rows = await session.scalars(
+        select(CategoryAttribute)
+        .where(CategoryAttribute.category_id == category_id)
+        .order_by(CategoryAttribute.position, CategoryAttribute.id)
+    )
+    return [(row.name, row.position) for row in rows]
+
+
 async def test_fresh_seed_sets_sections_and_hides_goalie(shop_session):
     """Чистая база: клюшки в своём разделе, вратарские скрыты."""
     sticks = await _category(shop_session, "Клюшки")
@@ -39,6 +60,31 @@ async def test_fresh_seed_sets_sections_and_hides_goalie(shop_session):
     assert accessories.section == "accessories"
     assert await _fields(shop_session, sticks.id) == _STICK_FIELDS
     assert await _fields(shop_session, goalie.id) == _STICK_FIELDS
+
+
+async def test_gear_seed_has_size_then_color(shop_session):
+    """Чистая база: восемь категорий формы, у каждой «Размер» (0) и «Цвет» (1).
+
+    Каждый алиас листа указывает на одну из них. Повторный сид поля не дублирует.
+    """
+    categories = (
+        await shop_session.scalars(select(Category).where(Category.section == "gear"))
+    ).all()
+    names = {category.name for category in categories}
+
+    assert len(categories) == 8
+    assert names == _GEAR_NAMES
+    for category in categories:
+        assert await _field_positions(shop_session, category.id) == _GEAR_FIELDS
+
+    assert CATEGORY_ALIASES
+    assert set(CATEGORY_ALIASES.values()) <= names
+
+    await seed_shop_categories(shop_session)
+    await shop_session.flush()
+
+    for category in categories:
+        assert await _field_positions(shop_session, category.id) == _GEAR_FIELDS
 
 
 async def test_deleted_non_system_category_is_not_restored(shop_session):
