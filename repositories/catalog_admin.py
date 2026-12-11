@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import and_, case, delete, distinct, func, or_, select
+from sqlalchemy import and_, case, delete, distinct, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
@@ -119,7 +119,7 @@ class ModelView:
 
 
 class CatalogAdmin:
-    """Скрытие, удаление категорий и снимки моделей. Сессию не коммитит."""
+    """Скрытие, удаление категорий, обнуление остатков и снимки моделей. Сессию не коммитит."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -262,6 +262,43 @@ class CatalogAdmin:
             can_delete=not is_system and reservation_count == 0,
             delete_block=_delete_block(is_system, reservation_count),
         )
+
+    async def reset_stock(self, category_id: int) -> int:
+        """Обнуляет свободный остаток партий категории.
+
+        remaining_quantity становится min(остаток, сумма waiting-броней партии).
+        sold и cancelled не держат штуки. Возвращает, сколько свободных сняли
+        (сумма free до обновления, как в _free_counts). Нет категории — 0.
+        Сессию не коммитит.
+        """
+        freed = (await self._free_counts()).get(category_id, 0)
+        held = (
+            select(func.sum(ShopReservation.quantity))
+            .where(
+                ShopReservation.batch_id == ShopBatch.id,
+                ShopReservation.status == ReservationStatus.WAITING,
+            )
+            .correlate(ShopBatch)
+            .scalar_subquery()
+        )
+        await self._session.execute(
+            update(ShopBatch)
+            .where(
+                ShopBatch.variant_id.in_(
+                    select(Variant.id)
+                    .join(ProductModel, ProductModel.id == Variant.model_id)
+                    .where(ProductModel.category_id == category_id)
+                )
+            )
+            .values(
+                remaining_quantity=func.min(
+                    ShopBatch.remaining_quantity,
+                    func.coalesce(held, 0),
+                )
+            )
+        )
+        await self._session.flush()
+        return freed
 
     async def models(self, category_id: int) -> list[ModelView]:
         """Модели категории по имени фирмы и модели. has_photo — есть ли photo_file_id."""

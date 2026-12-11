@@ -1,4 +1,4 @@
-"""Кабинет каталога: удаление категории, скрытие и фото модели."""
+"""Кабинет каталога: удаление категории, скрытие, фото модели и обнуление остатков."""
 
 from decimal import Decimal
 
@@ -100,6 +100,14 @@ def _reserve(
         unit_price=Decimal(batch.sell_price),
         status=status,
     )
+
+
+async def _remaining(session, batch_id: int) -> int:
+    remaining = await session.scalar(
+        select(ShopBatch.remaining_quantity).where(ShopBatch.id == batch_id)
+    )
+    assert remaining is not None
+    return int(remaining)
 
 
 async def _view(admin: CatalogAdmin, category_id: int) -> CategoryView:
@@ -450,3 +458,80 @@ async def test_color_photos(shop_session):
     assert int(left or 0) == 0
     listed = await admin.models(category.id)
     assert listed[0].colors_with_photo == 0
+
+
+async def test_reset_stock(shop_session):
+    """Свободные штуки снимаются. Waiting остаётся, sold и cancelled не держат остаток.
+
+    Чужая категория не меняется. Повторный вызов возвращает 0.
+    """
+    category = await _category(shop_session, "Щитки")
+    other = await _category(shop_session, "Нагрудники")
+    _brand, _model, variant, held_batch, _value_id = await _linked(
+        shop_session,
+        category,
+        remaining=5,
+    )
+    plain_batch = ShopBatch(
+        variant_id=variant.id,
+        city_id=held_batch.city_id,
+        sell_price=Decimal("15000.00"),
+        quantity_in=4,
+        remaining_quantity=4,
+    )
+    closed_batch = ShopBatch(
+        variant_id=variant.id,
+        city_id=held_batch.city_id,
+        sell_price=Decimal("15000.00"),
+        quantity_in=6,
+        remaining_quantity=6,
+    )
+    shop_session.add_all([plain_batch, closed_batch])
+    await shop_session.flush()
+    other_brand = Brand(name="CCM")
+    shop_session.add(other_brand)
+    await shop_session.flush()
+    other_model = ProductModel(category_id=other.id, brand_id=other_brand.id, name="Tacks")
+    shop_session.add(other_model)
+    await shop_session.flush()
+    other_variant = Variant(model_id=other_model.id, signature="o")
+    shop_session.add(other_variant)
+    await shop_session.flush()
+    other_batch = ShopBatch(
+        variant_id=other_variant.id,
+        city_id=held_batch.city_id,
+        sell_price=Decimal("9000.00"),
+        quantity_in=7,
+        remaining_quantity=7,
+    )
+    shop_session.add(other_batch)
+    await shop_session.flush()
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    shop_session.add_all(
+        [
+            _reserve(held_batch, customer, ReservationStatus.WAITING, quantity=2),
+            _reserve(held_batch, customer, ReservationStatus.SOLD, quantity=1),
+            _reserve(closed_batch, customer, ReservationStatus.CANCELLED, quantity=2),
+            _reserve(other_batch, customer, ReservationStatus.WAITING, quantity=1),
+        ]
+    )
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+
+    # 5−2 waiting, партия без броней, sold/cancelled не вычитаются.
+    assert await admin.reset_stock(category.id) == 3 + 4 + 6
+
+    assert await _remaining(shop_session, held_batch.id) == 2
+    assert await _remaining(shop_session, plain_batch.id) == 0
+    assert await _remaining(shop_session, closed_batch.id) == 0
+    assert await _remaining(shop_session, other_batch.id) == 7
+    card = await admin.category_card(category.id)
+    assert card is not None
+    assert card.free_count == 0
+    assert card.held_count == 2
+
+    assert await admin.reset_stock(category.id) == 0
+    assert await _remaining(shop_session, held_batch.id) == 2
+    assert await _remaining(shop_session, other_batch.id) == 7
