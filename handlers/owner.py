@@ -5,12 +5,19 @@ import asyncio
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, MessageOriginUser, User
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+    MessageOriginUser,
+    User,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.shop_models import Brand, Category, ModelColorPhoto, ProductModel, ShopAdmin, ShopCity
+from db.shop_models import Brand, Category, ProductModel, ShopAdmin, ShopCity
 from keyboards.callbacks import OwnerCB
 from keyboards.menu import BTN_CABINET
 from keyboards.owner import (
@@ -24,6 +31,7 @@ from keyboards.owner import (
     import_sections_keyboard,
     photo_actions_keyboard,
     photo_categories_keyboard,
+    photo_collect_keyboard,
     photo_colors_keyboard,
     photo_models_keyboard,
 )
@@ -60,6 +68,10 @@ _CATEGORY_NOTE = (
     "можно только если по категории не было броней."
 )
 _STICKS_HIDE_WARNING = "Покупатель увидит «Клюшки. Пока нет»."
+_PHOTO_PROMPT = "Пришли снимки (до 10), можно альбомом"
+# Кадры альбома приходят пачкой. Ответ один — когда все file_id уже записаны.
+_ALBUM_WAIT = 0.8
+_photo_save_lock = asyncio.Lock()
 
 # extra кнопки совпадает с ключом: схема, поле gid в настройках, подпись в отчёте.
 _SECTIONS = {
@@ -303,13 +315,40 @@ def _value_id(extra: str) -> int:
     return parsed if parsed > 0 else 0
 
 
-async def _color_file_id(session: AsyncSession, model_id: int, value_id: int) -> str | None:
-    return await session.scalar(
-        select(ModelColorPhoto.file_id).where(
-            ModelColorPhoto.model_id == model_id,
-            ModelColorPhoto.value_id == value_id,
-        )
-    )
+def _state_ids(data: dict) -> tuple[int, int] | None:
+    model_id = data.get("model_id")
+    raw_value = data.get("value_id", 0)
+    value_id = raw_value if isinstance(raw_value, int) and raw_value > 0 else 0
+    if not isinstance(model_id, int) or model_id <= 0:
+        return None
+    return model_id, value_id
+
+
+def _message_of(target: Message | CallbackQuery) -> Message | None:
+    if isinstance(target, Message):
+        return target
+    message = target.message
+    if isinstance(message, Message):
+        return message
+    return None
+
+
+async def _ack(
+    target: Message | CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Ответ на колбэк. Повторный answer (уже показали алерт) тихо пропускается."""
+    if not isinstance(target, CallbackQuery):
+        return
+    try:
+        if text is None:
+            await target.answer()
+        else:
+            await target.answer(text, show_alert=show_alert)
+    except TelegramBadRequest:
+        return
 
 
 async def _bound_caption(session: AsyncSession, model: ProductModel, value_id: int) -> str | None:
@@ -323,58 +362,93 @@ async def _bound_caption(session: AsyncSession, model: ProductModel, value_id: i
     return f"{title} · {color.value}"
 
 
-async def _remember_photo(state: FSMContext, model_id: int, value_id: int) -> None:
+async def _begin_collect(state: FSMContext, model_id: int, value_id: int) -> None:
     await state.set_state(AttachPhoto.photo)
-    await state.update_data(model_id=model_id, value_id=value_id)
+    await state.set_data({"model_id": model_id, "value_id": value_id, "group_id": None})
 
 
-async def _ask_model_photo(
-    message: Message,
+async def _still_collecting(
     state: FSMContext,
     model_id: int,
     value_id: int,
-    *,
-    replace: bool,
+    group_id: str,
+) -> bool:
+    if await state.get_state() != AttachPhoto.photo.state:
+        return False
+    data = await state.get_data()
+    ids = _state_ids(data)
+    return ids == (model_id, value_id) and data.get("group_id") == group_id
+
+
+async def _reply_saved(
+    message: Message,
+    model_id: int,
+    value_id: int,
+    before: int,
+    total: int,
 ) -> None:
-    await _remember_photo(state, model_id, value_id)
-    text = "Пришли новый снимок." if replace else "Пришли снимок."
-    await message.answer(text)
+    if total == before:
+        await message.answer("Больше 10 нельзя")
+        return
+    await message.answer(
+        f"Добавлено, всего {total}. Ещё или «Готово».",
+        reply_markup=photo_collect_keyboard(model_id, value_id),
+    )
 
 
 async def _open_photo_slot(
-    callback: CallbackQuery,
-    state: FSMContext,
+    target: Message | CallbackQuery,
     session: AsyncSession,
-    model: ProductModel,
+    model_id: int,
     value_id: int,
+    state: FSMContext,
 ) -> None:
-    message = callback.message
+    """0 фото — ждём снимки. 1 — карточка. 2+ — альбом и подпись с кнопками."""
+    model = await session.get(ProductModel, model_id)
+    if model is None:
+        await state.clear()
+        await _ack(target, "Этой модели уже нет.", show_alert=True)
+        return
     caption = await _bound_caption(session, model, value_id)
     if caption is None:
-        await callback.answer("Этого цвета уже нет.", show_alert=True)
+        await state.clear()
+        await _ack(target, "Этого цвета уже нет.", show_alert=True)
         return
-    if value_id == 0:
-        file_id = model.photo_file_id
-    else:
-        file_id = await _color_file_id(session, model.id, value_id)
-    if not file_id:
-        if not isinstance(message, Message):
-            await _remember_photo(state, model.id, value_id)
-            await callback.answer("Пришли снимок.", show_alert=True)
+    photos = await CatalogAdmin(session).photos(model_id, value_id)
+    message = _message_of(target)
+    if not photos:
+        await _begin_collect(state, model_id, value_id)
+        if message is None:
+            await _ack(target, _PHOTO_PROMPT, show_alert=True)
             return
-        await callback.answer()
-        await _ask_model_photo(message, state, model.id, value_id, replace=False)
+        await _ack(target)
+        await message.answer(
+            _PHOTO_PROMPT,
+            reply_markup=photo_collect_keyboard(model_id, value_id),
+        )
         return
     await state.clear()
-    if not isinstance(message, Message):
-        await callback.answer()
+    if message is None:
+        await _ack(target)
         return
-    await callback.answer()
-    markup = photo_actions_keyboard(model.id, model.category_id, value_id)
+    await _ack(target)
+    actions = photo_actions_keyboard(model.id, model.category_id, value_id)
+    if len(photos) == 1:
+        try:
+            await message.answer_photo(photos[0], caption=caption, reply_markup=actions)
+        except TelegramBadRequest:
+            await message.answer(f"Снимок не открылся.\n{caption}", reply_markup=actions)
+        return
+    media = [InputMediaPhoto(media=file_id) for file_id in photos]
     try:
-        await message.answer_photo(file_id, caption=caption, reply_markup=markup)
+        await message.bot.send_media_group(message.chat.id, media)
     except TelegramBadRequest:
-        await message.answer(f"Снимок не открылся.\n{caption}", reply_markup=markup)
+        await message.answer(
+            f"Снимки не открылись.\n{caption} · {len(photos)} фото",
+            reply_markup=actions,
+        )
+        return
+    await message.answer(f"{caption} · {len(photos)} фото", reply_markup=actions)
 
 
 @router.message(F.text == BTN_CABINET)
@@ -797,7 +871,13 @@ async def open_model_photo(
             markup = photo_colors_keyboard(model.id, colors, model.category_id)
             await _show_text(message, title, markup, edit=True)
             return
-    await _open_photo_slot(callback, state, session, model, _value_id(callback_data.extra))
+    await _open_photo_slot(
+        callback,
+        session,
+        model.id,
+        _value_id(callback_data.extra),
+        state,
+    )
 
 
 @router.callback_query(OwnerCB.filter(F.action == "photo_new"))
@@ -810,13 +890,33 @@ async def ask_replace_photo(
         await callback.answer("Сначала выбери модель.", show_alert=True)
         return
     value_id = _value_id(callback_data.extra)
+    await _begin_collect(state, callback_data.item_id, value_id)
     message = callback.message
     if not isinstance(message, Message):
-        await _remember_photo(state, callback_data.item_id, value_id)
-        await callback.answer("Пришли новый снимок.", show_alert=True)
+        await callback.answer(_PHOTO_PROMPT, show_alert=True)
         return
     await callback.answer()
-    await _ask_model_photo(message, state, callback_data.item_id, value_id, replace=True)
+    await message.answer(
+        _PHOTO_PROMPT,
+        reply_markup=photo_collect_keyboard(callback_data.item_id, value_id),
+    )
+
+
+@router.callback_query(OwnerCB.filter(F.action == "photo_done"))
+async def finish_model_photos(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    await _open_photo_slot(
+        callback,
+        session,
+        callback_data.item_id,
+        _value_id(callback_data.extra),
+        state,
+    )
 
 
 @router.callback_query(OwnerCB.filter(F.action == "photo_clear"))
@@ -826,32 +926,19 @@ async def clear_model_photo(
     state: FSMContext,
     session: AsyncSession,
 ) -> None:
-    await state.clear()
-    message = callback.message
     model = await session.get(ProductModel, callback_data.item_id)
     if model is None:
+        await state.clear()
         await callback.answer("Этой модели уже нет.", show_alert=True)
         return
-    category_id = model.category_id
     value_id = _value_id(callback_data.extra)
-    admin = CatalogAdmin(session)
-    if value_id:
-        await admin.clear_color_photo(model.id, value_id)
-    else:
-        await admin.clear_photo(model.id)
-    view = await _models_view(session, category_id)
-    if view is None:
-        text, markup = await _photo_categories_view(session)
-    else:
-        text, markup = view
-    await callback.answer("Фото убрано")
-    if not isinstance(message, Message):
+    if await _bound_caption(session, model, value_id) is None:
+        await state.clear()
+        await callback.answer("Этого цвета уже нет.", show_alert=True)
         return
-    try:
-        await message.delete()
-    except TelegramBadRequest:
-        pass
-    await message.answer(f"Фото убрано.\n\n{text}", reply_markup=markup)
+    await CatalogAdmin(session).clear_photos(model.id, value_id)
+    await callback.answer("Фото убраны", show_alert=True)
+    await _open_photo_slot(callback, session, model.id, value_id, state)
 
 
 @router.message(AttachPhoto.photo, F.photo)
@@ -861,38 +948,44 @@ async def save_model_photo(
     session: AsyncSession,
 ) -> None:
     data = await state.get_data()
-    model_id = data.get("model_id")
-    raw_value = data.get("value_id", 0)
-    value_id = raw_value if isinstance(raw_value, int) and raw_value > 0 else 0
-    if not isinstance(model_id, int) or model_id <= 0:
+    ids = _state_ids(data)
+    if ids is None:
         await state.clear()
         await message.answer("Сначала выбери модель.", reply_markup=cabinet_menu())
         return
+    model_id, value_id = ids
     model = await session.get(ProductModel, model_id)
     if model is None:
         await state.clear()
         await message.answer("Этой модели уже нет.", reply_markup=cabinet_menu())
         return
-    caption_title = await _bound_caption(session, model, value_id)
-    if caption_title is None:
+    if await _bound_caption(session, model, value_id) is None:
         await state.clear()
         await message.answer("Этого цвета уже нет.", reply_markup=cabinet_menu())
         return
     file_id = message.photo[-1].file_id
+    group_id = message.media_group_id
     admin = CatalogAdmin(session)
-    if value_id:
-        await admin.set_color_photo(model.id, value_id, file_id)
-    else:
-        await admin.set_photo(model.id, file_id)
-    await state.clear()
-    caption = f"Фото привязано.\n{caption_title}"
-    markup = photo_actions_keyboard(model.id, model.category_id, value_id)
-    try:
-        await message.answer_photo(file_id, caption=caption, reply_markup=markup)
-    except TelegramBadRequest:
-        await message.answer(caption, reply_markup=markup)
+    async with _photo_save_lock:
+        fresh = await state.get_data()
+        seen = group_id is not None and fresh.get("group_id") == group_id
+        before = len(await admin.photos(model_id, value_id))
+        total = await admin.add_photo(model_id, value_id, file_id)
+        if group_id is not None:
+            # Коммит отпускает запись SQLite: соседние кадры альбома пишутся, пока ждём.
+            await session.commit()
+            if not seen:
+                await state.update_data(group_id=group_id)
+    if group_id is not None and seen:
+        return
+    if group_id is not None:
+        await asyncio.sleep(_ALBUM_WAIT)
+        if not await _still_collecting(state, model_id, value_id, group_id):
+            return
+        total = len(await CatalogAdmin(session).photos(model_id, value_id))
+    await _reply_saved(message, model_id, value_id, before, total)
 
 
 @router.message(AttachPhoto.photo)
 async def photo_required(message: Message) -> None:
-    await message.answer("Пришли снимок.")
+    await message.answer(_PHOTO_PROMPT)
