@@ -19,6 +19,7 @@ from keyboards.owner import (
     categories_keyboard,
     category_card_keyboard,
     category_delete_keyboard,
+    category_reset_keyboard,
     import_confirm_keyboard,
     import_sections_keyboard,
     photo_actions_keyboard,
@@ -242,6 +243,16 @@ def _delete_text(card: CategoryCard) -> str:
             f"вариантов: {card.variant_count}",
             f"штук: {card.free_count + card.held_count}",
             f"фото: {card.models_with_photo}",
+        ]
+    )
+
+
+def _reset_text(card: CategoryCard) -> str:
+    return "\n".join(
+        [
+            f"Обнулить свободный остаток «{card.name}»?",
+            f"Обнулится: {card.free_count} шт.",
+            f"В бронях останется: {card.held_count} шт.",
         ]
     )
 
@@ -679,6 +690,57 @@ async def confirm_delete_category(
     if not isinstance(message, Message):
         return
     text, markup = await _categories_view(session)
+    await _show_text(message, text, markup, edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "cat_zero"))
+async def ask_reset_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    message = callback.message
+    card = await CatalogAdmin(session).category_card(callback_data.item_id)
+    if card is None:
+        await callback.answer("Этой категории уже нет.", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = await _categories_view(session)
+            await _show_text(message, text, markup, edit=True)
+        return
+    if card.free_count == 0:
+        await callback.answer("Свободных остатков нет", show_alert=True)
+        if isinstance(message, Message):
+            text, markup = _card_view(card)
+            await _show_text(message, text, markup, edit=True)
+        return
+    if not isinstance(message, Message):
+        await callback.answer(_reset_text(card), show_alert=True)
+        return
+    await callback.answer()
+    await _show_text(message, _reset_text(card), category_reset_keyboard(card.id), edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "cat_zero_ok"))
+async def confirm_reset_category(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    n = await CatalogAdmin(session).reset_stock(callback_data.item_id)
+    await callback.answer(f"Обнулено {n} шт", show_alert=True)
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    card = await CatalogAdmin(session).category_card(callback_data.item_id)
+    if card is None:
+        text, markup = await _categories_view(session)
+        await _show_text(message, text, markup, edit=True)
+        return
+    text, markup = _card_view(card)
     await _show_text(message, text, markup, edit=True)
 
 
