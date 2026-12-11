@@ -17,7 +17,7 @@ from db.shop_models import (
     Variant,
     VariantValue,
 )
-from repositories.catalog_writer import CatalogWriter, Change
+from repositories.catalog_writer import CatalogWriter, CategorySectionError, Change
 from services.import_schema import ImportRow, RowError
 
 pytestmark = pytest.mark.asyncio
@@ -222,3 +222,63 @@ async def test_ensure_category_creates_gear_category_with_attributes(shop_sessio
     ).all()
     assert [(item.name, item.position) for item in attributes] == [("Размер", 0), ("Цвет", 1)]
     assert await shop_session.scalar(select(func.count()).select_from(Category)) == 12
+
+
+async def test_find_category_ignores_case_and_does_not_create(shop_session):
+    city = await _city(shop_session)
+    writer = CatalogWriter(shop_session, city)
+    before = await shop_session.scalar(select(func.count()).select_from(Category))
+
+    found = await writer.find_category("шлемы")
+    ensured = await writer.ensure_category("шлемы", "gear", ("Размер",))
+
+    assert found is not None
+    assert found.name == "Шлемы"
+    assert found.section == "gear"
+    assert ensured.id == found.id
+    assert ensured.name == "Шлемы"
+    assert await shop_session.scalar(select(func.count()).select_from(Category)) == before
+
+
+async def test_upsert_finds_category_ignoring_case(shop_session):
+    city = await _city(shop_session)
+    writer = CatalogWriter(shop_session, city)
+    row = _stick(quantity=1, price=1000)
+    folded = ImportRow(
+        category="клюшки",
+        brand=row.brand,
+        model=row.model,
+        attributes=row.attributes,
+        quantity=row.quantity,
+        price=row.price,
+    )
+
+    result = await writer.upsert(folded)
+
+    assert result == Change(created=True, old_qty=0, new_qty=1, old_price=0, new_price=1000)
+    names = list(await shop_session.scalars(select(Category.name)))
+    assert "клюшки" not in names
+    assert names.count("Клюшки") == 1
+
+
+async def test_ensure_category_rejects_foreign_section(shop_session):
+    city = await _city(shop_session)
+    writer = CatalogWriter(shop_session, city)
+
+    with pytest.raises(CategorySectionError, match="Аксессуары") as caught:
+        await writer.ensure_category("Аксессуары", "gear", ("Размер",))
+
+    assert caught.value.name == "Аксессуары"
+    assert caught.value.section == "accessories"
+    assert caught.value.expected == "gear"
+    section = await shop_session.scalar(
+        select(Category.section).where(Category.name == "Аксессуары")
+    )
+    assert section == "accessories"
+    attributes = await shop_session.scalar(
+        select(func.count())
+        .select_from(CategoryAttribute)
+        .join(Category, CategoryAttribute.category_id == Category.id)
+        .where(Category.name == "Аксессуары")
+    )
+    assert attributes == 0

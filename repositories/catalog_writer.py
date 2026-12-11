@@ -23,6 +23,7 @@ from db.shop_models import (
     VariantValue,
 )
 from services.import_schema import ImportRow, RowError
+from utils.sheet import normalize_name
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,16 @@ class Change:
     new_price: int
 
 
+class CategorySectionError(Exception):
+    """Категория уже есть в другом разделе. Импорт не переносит её между листами."""
+
+    def __init__(self, name: str, section: str, expected: str) -> None:
+        self.name = name
+        self.section = section
+        self.expected = expected
+        super().__init__(f"категория «{name}» относится к разделу «{section}»")
+
+
 class CatalogWriter:
     """Находит или создаёт бренд, модель, вариант и партию города.
 
@@ -50,6 +61,23 @@ class CatalogWriter:
         self._session = session
         self._city = city
 
+    async def find_category(self, name: str) -> Category | None:
+        """Категория с тем же именем без учёта регистра и лишних пробелов.
+
+        Сравнение через normalize_name: lower() в SQLite не меняет кириллицу,
+        поэтому «шлемы» не совпало бы с «Шлемы» в SQL.
+        """
+        key = normalize_name(name)
+        rows = (
+            await self._session.scalars(
+                select(Category).order_by(Category.position, Category.id)
+            )
+        ).all()
+        for category in rows:
+            if normalize_name(category.name) == key:
+                return category
+        return None
+
     async def ensure_category(
         self,
         name: str,
@@ -58,11 +86,11 @@ class CatalogWriter:
     ) -> Category:
         """Находит категорию или создаёт её с разделом и полями.
 
-        Порядок кнопок и скрытие уже существующей категории не меняет.
+        Поиск без регистра. Порядок кнопок и скрытие уже существующей категории не меняет.
         Недостающие поля дописывает в конец, старые не двигает.
-        Раздел приводит к переданному: его знает лист, с которого идёт импорт.
+        Раздел найденной категории не меняет: другой раздел — CategorySectionError.
         """
-        category = await self._session.scalar(select(Category).where(Category.name == name))
+        category = await self.find_category(name)
         if category is None:
             max_position = await self._session.scalar(select(func.max(Category.position)))
             position = 0 if max_position is None else int(max_position) + 1
@@ -70,7 +98,7 @@ class CatalogWriter:
             self._session.add(category)
             await self._session.flush()
         elif category.section != section:
-            category.section = section
+            raise CategorySectionError(category.name, category.section, section)
 
         existing = {
             item.name: item
@@ -104,7 +132,7 @@ class CatalogWriter:
         Если штук на листе меньше, чем в бронях waiting, партию не трогает
         и возвращает RowError. Номера строки у писателя нет, поэтому row_num равен 0.
         """
-        category = await self._session.scalar(select(Category).where(Category.name == row.category))
+        category = await self.find_category(row.category)
         if category is None:
             return RowError(0, f"нет категории «{row.category}»")
 
