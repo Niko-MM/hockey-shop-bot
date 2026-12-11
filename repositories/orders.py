@@ -16,7 +16,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
-    ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationNotice,
     ReservationStatus,
@@ -241,7 +241,6 @@ class OrdersRepository:
                     Brand.name,
                     ProductModel.name,
                     ProductModel.id,
-                    ProductModel.photo_file_id,
                     Variant.id,
                 )
                 .join(Customer, Customer.id == ShopReservation.customer_id)
@@ -257,11 +256,12 @@ class OrdersRepository:
         lines = await self._attribute_lines(variant_ids)
         color_values = await self._color_value_ids(variant_ids)
         color_photos = await self._color_photos(
+            {model_id for *_, model_id, _variant_id in rows},
             {
                 (model_id, color_values[variant_id])
-                for _, _, _, _, _, model_id, _, variant_id in rows
+                for *_, model_id, variant_id in rows
                 if variant_id in color_values
-            }
+            },
         )
         grouped: dict[int, list] = {}
         for row in rows:
@@ -270,7 +270,7 @@ class OrdersRepository:
         views: list[OrderView] = []
         for key, group in grouped.items():
             group.sort(key=lambda item: item[0].id)
-            reservation, customer, category, brand, model, model_id, model_photo, variant_id = group[0]
+            reservation, customer, category, brand, model, model_id, variant_id = group[0]
             attrs = lines.get(variant_id, [])
             attr_lines = tuple(f"{name}: {value}" for name, value in attrs)
             value_id = color_values.get(variant_id)
@@ -289,7 +289,7 @@ class OrdersRepository:
                         (Decimal(item[0].unit_price) * item[0].quantity for item in group),
                         Decimal(0),
                     ),
-                    photo_file_id=photo or model_photo,
+                    photo_file_id=photo or color_photos.get((model_id, None)),
                     created_at=min(_utc(item[0].created_at) for item in group),
                 )
             )
@@ -354,23 +354,27 @@ class OrdersRepository:
         ).all()
         return {variant_id: value_id for variant_id, value_id in rows}
 
-    async def _color_photos(self, pairs: set[tuple[int, int]]) -> dict[tuple[int, int], str]:
-        if not pairs:
+    async def _color_photos(
+        self,
+        model_ids: set[int],
+        pairs: set[tuple[int, int]],
+    ) -> dict[tuple[int, int | None], str]:
+        """Первый file_id по (position, id): фото цвета пары и общее (value_id IS NULL)."""
+        if not model_ids:
             return {}
         rows = (
             await self._session.execute(
-                select(ModelColorPhoto.model_id, ModelColorPhoto.value_id, ModelColorPhoto.file_id)
-                .where(
-                    ModelColorPhoto.model_id.in_({model_id for model_id, _ in pairs}),
-                    ModelColorPhoto.value_id.in_({value_id for _, value_id in pairs}),
-                )
+                select(ModelPhoto.model_id, ModelPhoto.value_id, ModelPhoto.file_id)
+                .where(ModelPhoto.model_id.in_(model_ids))
+                .order_by(ModelPhoto.position, ModelPhoto.id)
             )
         ).all()
-        return {
-            (model_id, value_id): file_id
-            for model_id, value_id, file_id in rows
-            if (model_id, value_id) in pairs
-        }
+        photos: dict[tuple[int, int | None], str] = {}
+        for model_id, value_id, file_id in rows:
+            if value_id is not None and (model_id, value_id) not in pairs:
+                continue
+            photos.setdefault((model_id, value_id), file_id)
+        return photos
 
     async def _first_stick_photos(self, stick_ids: set[int]) -> dict[int, str]:
         if not stick_ids:

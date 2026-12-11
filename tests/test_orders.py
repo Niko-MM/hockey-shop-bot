@@ -10,7 +10,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
-    ModelColorPhoto,
+    ModelPhoto,
     ProductModel,
     ReservationNotice,
     ReservationStatus,
@@ -389,9 +389,8 @@ async def test_shop_order_sums_two_batches(shop_session):
     assert alone.amount == Decimal("10000.00")
 
 
-async def test_shop_photo_prefers_color_file(shop_session):
+async def test_shop_photo_takes_first_color_photo_by_position(shop_session):
     city, category, model, customer = await _catalog(shop_session)
-    model.photo_file_id = "model-file"
     grip = await shop_session.scalar(
         select(CategoryAttribute).where(
             CategoryAttribute.category_id == category.id,
@@ -422,7 +421,19 @@ async def test_shop_photo_prefers_color_file(shop_session):
                 attribute_id=grip.id,
                 value_id=grip_value.id,
             ),
-            ModelColorPhoto(model_id=model.id, value_id=color_value.id, file_id="color-file"),
+            ModelPhoto(
+                model_id=model.id,
+                value_id=color_value.id,
+                file_id="second",
+                position=1,
+            ),
+            ModelPhoto(
+                model_id=model.id,
+                value_id=color_value.id,
+                file_id="first",
+                position=0,
+            ),
+            ModelPhoto(model_id=model.id, value_id=None, file_id="general", position=0),
         ]
     )
     reservation = _reserve(batch, customer, 1, 10)
@@ -433,15 +444,35 @@ async def test_shop_photo_prefers_color_file(shop_session):
 
     view = (await OrdersRepository(shop_session).waiting())[0]
 
-    assert view.photo_file_id == "color-file"
+    assert view.photo_file_id == "first"
     assert view.lines == ("Хват: левый", "Цвет: белый")
     assert view.key == reservation.id
 
 
 async def test_shop_photo_falls_back_to_model(shop_session):
-    city, _category, model, customer = await _catalog(shop_session)
-    model.photo_file_id = "model-file"
+    city, category, model, customer = await _catalog(shop_session)
+    color = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert color is not None
+    color_value = AttributeValue(attribute_id=color.id, value="белый")
+    shop_session.add(color_value)
+    await shop_session.flush()
     batch = await _batch(shop_session, city, model, remaining=2, signature="plain")
+    shop_session.add_all(
+        [
+            VariantValue(
+                variant_id=batch.variant_id,
+                attribute_id=color.id,
+                value_id=color_value.id,
+            ),
+            ModelPhoto(model_id=model.id, value_id=None, file_id="later", position=1),
+            ModelPhoto(model_id=model.id, value_id=None, file_id="model-file", position=0),
+        ]
+    )
     reservation = _reserve(batch, customer, 1, 11)
     shop_session.add(reservation)
     await shop_session.flush()
@@ -451,7 +482,38 @@ async def test_shop_photo_falls_back_to_model(shop_session):
     view = (await OrdersRepository(shop_session).waiting())[0]
 
     assert view.photo_file_id == "model-file"
-    assert view.lines == ()
+    assert view.lines == ("Цвет: белый",)
+
+
+async def test_shop_photo_is_none_without_model_photos(shop_session):
+    city, category, model, customer = await _catalog(shop_session)
+    color = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert color is not None
+    color_value = AttributeValue(attribute_id=color.id, value="белый")
+    shop_session.add(color_value)
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=2, signature="bare")
+    shop_session.add(
+        VariantValue(
+            variant_id=batch.variant_id,
+            attribute_id=color.id,
+            value_id=color_value.id,
+        )
+    )
+    reservation = _reserve(batch, customer, 1, 12)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.photo_file_id is None
 
 
 async def test_used_without_photo_is_none(shop_session):
