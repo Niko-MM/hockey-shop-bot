@@ -27,6 +27,7 @@ from services.catalog.steps import AttributeStep, Step
 from services.catalog.stock import StockItem, StockLoader
 from services.checkout import CheckoutText
 from services.notify import StaffNotifier
+from services.order_code import order_code
 
 router = Router()
 
@@ -242,10 +243,10 @@ def _reopen_stock(selection: Selection, items: list[StockItem]) -> None:
             return
 
 
-def _staff_text(card: ProductCard, customer: Customer) -> str:
+def _staff_text(card: ProductCard, customer: Customer, code: str) -> str:
     buyer = customer.name or "Покупатель"
     nick = f"@{customer.username}" if customer.username else "не указан"
-    return f"Новая бронь\n\nПокупатель: {buyer}\nНик: {nick}\n\n{card.text}"
+    return f"Новая бронь {code}\n\nПокупатель: {buyer}\nНик: {nick}\n\n{card.text}"
 
 
 async def _notify_staff(
@@ -254,11 +255,12 @@ async def _notify_staff(
     created: list[ShopReservation],
     card: ProductCard,
     customer: Customer,
+    code: str,
 ) -> None:
     """Карточка владельцу и админам. Общий admin_message_id закрывает всю пачку партий."""
     if not created:
         return
-    text = _staff_text(card, customer)
+    text = _staff_text(card, customer, code)
     photos = [card.photo_file_id] if card.photo_file_id else None
     delivered = await StaffNotifier(bot, session).send(
         text,
@@ -386,25 +388,28 @@ async def confirm_order(
                 raise
         return
     order_no = int(created[0].order_no or created[0].id)
+    code = order_code(order_no)
     await session.commit()
     await state.clear()
     await session.refresh(customer)
     for row in created:
         await session.refresh(row)
-    if await _ignore_telegram(_notify_staff(callback.bot, session, created, card, customer)):
+    if await _ignore_telegram(
+        _notify_staff(callback.bot, session, created, card, customer, code)
+    ):
         await session.commit()
     await _ignore_telegram(callback.answer())
     await _ignore_telegram(
         _edit_html(
             callback,
-            CheckoutText.accepted_caption(card.text.splitlines(), order_no),
+            CheckoutText.accepted_caption(card.text.splitlines(), code),
             seller_keyboard(card.seller_text),
         )
     )
     if callback.message is not None:
         await _ignore_telegram(
             callback.message.answer(
-                CheckoutText.template(f"Заявка №{order_no}"),
+                CheckoutText.template(code),
                 parse_mode="HTML",
             )
         )
