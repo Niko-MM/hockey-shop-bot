@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, distinct, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
@@ -95,13 +95,27 @@ class CategoryCard:
 
 
 @dataclass(frozen=True)
+class ColorView:
+    """Значение «Цвет» из вариантов модели и есть ли у него своё фото."""
+
+    value_id: int
+    value: str
+    has_photo: bool
+
+
+@dataclass(frozen=True)
 class ModelView:
-    """Модель в списке кабинета."""
+    """Модель в списке кабинета.
+
+    colors_total — разные «Цвет» в вариантах. colors_with_photo — сколько из них с фото.
+    """
 
     id: int
     brand_name: str
     name: str
     has_photo: bool
+    colors_total: int
+    colors_with_photo: int
 
 
 class CatalogAdmin:
@@ -259,15 +273,21 @@ class CatalogAdmin:
                 .order_by(Brand.name, ProductModel.name, ProductModel.id)
             )
         ).all()
-        return [
-            ModelView(
-                id=model.id,
-                brand_name=brand_name,
-                name=model.name,
-                has_photo=bool(model.photo_file_id),
+        color_counts = await self._color_counts(category_id)
+        views: list[ModelView] = []
+        for model, brand_name in rows:
+            total, with_photo = color_counts.get(model.id, (0, 0))
+            views.append(
+                ModelView(
+                    id=model.id,
+                    brand_name=brand_name,
+                    name=model.name,
+                    has_photo=bool(model.photo_file_id),
+                    colors_total=total,
+                    colors_with_photo=with_photo,
+                )
             )
-            for model, brand_name in rows
-        ]
+        return views
 
     async def set_photo(self, model_id: int, file_id: str) -> None:
         """Пишет photo_file_id модели. Нет модели — ничего не делает."""
@@ -283,6 +303,62 @@ class CatalogAdmin:
         if model is None:
             return
         model.photo_file_id = None
+        await self._session.flush()
+
+    async def colors(self, model_id: int) -> list[ColorView]:
+        """Значения «Цвет» из вариантов модели. Один цвет на нескольких вариантах — одна строка."""
+        has_photo = func.max(case((ModelColorPhoto.id.is_not(None), 1), else_=0))
+        rows = (
+            await self._session.execute(
+                select(AttributeValue.id, AttributeValue.value, has_photo)
+                .select_from(Variant)
+                .join(VariantValue, VariantValue.variant_id == Variant.id)
+                .join(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
+                .join(AttributeValue, AttributeValue.id == VariantValue.value_id)
+                .outerjoin(
+                    ModelColorPhoto,
+                    and_(
+                        ModelColorPhoto.model_id == Variant.model_id,
+                        ModelColorPhoto.value_id == AttributeValue.id,
+                    ),
+                )
+                .where(
+                    Variant.model_id == model_id,
+                    CategoryAttribute.name == "Цвет",
+                )
+                .group_by(AttributeValue.id, AttributeValue.value)
+                .order_by(AttributeValue.value, AttributeValue.id)
+            )
+        ).all()
+        return [
+            ColorView(value_id=value_id, value=value, has_photo=bool(flagged))
+            for value_id, value, flagged in rows
+        ]
+
+    async def set_color_photo(self, model_id: int, value_id: int, file_id: str) -> None:
+        """Пишет file_id цвета. Повтор по той же паре заменяет строку, а не добавляет."""
+        photo = await self._session.scalar(
+            select(ModelColorPhoto).where(
+                ModelColorPhoto.model_id == model_id,
+                ModelColorPhoto.value_id == value_id,
+            )
+        )
+        if photo is None:
+            self._session.add(
+                ModelColorPhoto(model_id=model_id, value_id=value_id, file_id=file_id)
+            )
+        else:
+            photo.file_id = file_id
+        await self._session.flush()
+
+    async def clear_color_photo(self, model_id: int, value_id: int) -> None:
+        """Удаляет фото цвета. Нет строки — ничего не делает."""
+        await self._session.execute(
+            delete(ModelColorPhoto).where(
+                ModelColorPhoto.model_id == model_id,
+                ModelColorPhoto.value_id == value_id,
+            )
+        )
         await self._session.flush()
 
     async def _model_counts(self) -> dict[int, int]:
@@ -370,3 +446,37 @@ class CatalogAdmin:
 
     async def _ids(self, statement) -> list[int]:
         return list(await self._session.scalars(statement))
+
+    async def _color_counts(self, category_id: int) -> dict[int, tuple[int, int]]:
+        """model_id → (сколько разных «Цвет» в вариантах, сколько из них с фото)."""
+        with_photo = case((ModelColorPhoto.id.is_not(None), AttributeValue.id), else_=None)
+        rows = (
+            await self._session.execute(
+                select(
+                    Variant.model_id,
+                    func.count(distinct(AttributeValue.id)),
+                    func.count(distinct(with_photo)),
+                )
+                .select_from(Variant)
+                .join(ProductModel, ProductModel.id == Variant.model_id)
+                .join(VariantValue, VariantValue.variant_id == Variant.id)
+                .join(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
+                .join(AttributeValue, AttributeValue.id == VariantValue.value_id)
+                .outerjoin(
+                    ModelColorPhoto,
+                    and_(
+                        ModelColorPhoto.model_id == Variant.model_id,
+                        ModelColorPhoto.value_id == AttributeValue.id,
+                    ),
+                )
+                .where(
+                    ProductModel.category_id == category_id,
+                    CategoryAttribute.name == "Цвет",
+                )
+                .group_by(Variant.model_id)
+            )
+        ).all()
+        return {
+            model_id: (int(total), int(photographed))
+            for model_id, total, photographed in rows
+        }

@@ -26,6 +26,7 @@ from repositories.catalog_admin import (
     CategoryInUseError,
     CategoryProtectedError,
     CategoryView,
+    ColorView,
     ModelView,
 )
 
@@ -249,7 +250,14 @@ async def test_set_and_clear_photo(shop_session):
     shop_session.add(model)
     await shop_session.flush()
     admin = CatalogAdmin(shop_session)
-    bare = ModelView(id=model.id, brand_name="Bauer", name="Flylite", has_photo=False)
+    bare = ModelView(
+        id=model.id,
+        brand_name="Bauer",
+        name="Flylite",
+        has_photo=False,
+        colors_total=0,
+        colors_with_photo=0,
+    )
     assert await admin.models(category.id) == [bare]
 
     await admin.set_photo(model.id, "AgAC_flylite")
@@ -259,7 +267,14 @@ async def test_set_and_clear_photo(shop_session):
     )
     assert saved == "AgAC_flylite"
     assert await admin.models(category.id) == [
-        ModelView(id=model.id, brand_name="Bauer", name="Flylite", has_photo=True)
+        ModelView(
+            id=model.id,
+            brand_name="Bauer",
+            name="Flylite",
+            has_photo=True,
+            colors_total=0,
+            colors_with_photo=0,
+        )
     ]
 
     await admin.clear_photo(model.id)
@@ -351,3 +366,87 @@ async def test_delete_category_with_color_photo(shop_session):
     assert not await _present(shop_session, Category, category_id)
     assert not await _present(shop_session, ProductModel, model.id)
     assert not await _present(shop_session, AttributeValue, value_id)
+
+
+async def test_color_photos(shop_session):
+    """Два цвета — две строки. Повторный set не плодит фото, clear снимает."""
+    category = await _category(shop_session, "Перчатки")
+    brand = Brand(name="Bauer")
+    shop_session.add(brand)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Tacks")
+    shop_session.add(model)
+    await shop_session.flush()
+    color_attr = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert color_attr is not None
+    black = AttributeValue(attribute_id=color_attr.id, value="чёрный")
+    white = AttributeValue(attribute_id=color_attr.id, value="белый")
+    unused = AttributeValue(attribute_id=color_attr.id, value="синий")
+    shop_session.add_all([black, white, unused])
+    await shop_session.flush()
+    for signature, value in (("black-a", black), ("black-b", black), ("white", white)):
+        variant = Variant(model_id=model.id, signature=signature)
+        shop_session.add(variant)
+        await shop_session.flush()
+        shop_session.add(
+            VariantValue(
+                variant_id=variant.id,
+                attribute_id=color_attr.id,
+                value_id=value.id,
+            )
+        )
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    bare = [
+        ColorView(value_id=white.id, value="белый", has_photo=False),
+        ColorView(value_id=black.id, value="чёрный", has_photo=False),
+    ]
+    assert await admin.colors(model.id) == bare
+    assert await admin.models(category.id) == [
+        ModelView(
+            id=model.id,
+            brand_name="Bauer",
+            name="Tacks",
+            has_photo=False,
+            colors_total=2,
+            colors_with_photo=0,
+        )
+    ]
+
+    await admin.set_color_photo(model.id, black.id, "AgAC_black")
+
+    assert await admin.colors(model.id) == [
+        ColorView(value_id=white.id, value="белый", has_photo=False),
+        ColorView(value_id=black.id, value="чёрный", has_photo=True),
+    ]
+
+    await admin.set_color_photo(model.id, black.id, "AgAC_black_2")
+
+    photos = (
+        await shop_session.scalars(
+            select(ModelColorPhoto).where(ModelColorPhoto.model_id == model.id)
+        )
+    ).all()
+    assert len(photos) == 1
+    assert photos[0].value_id == black.id
+    assert photos[0].file_id == "AgAC_black_2"
+    listed = await admin.models(category.id)
+    assert listed[0].colors_total == 2
+    assert listed[0].colors_with_photo == 1
+
+    await admin.clear_color_photo(model.id, black.id)
+
+    assert await admin.colors(model.id) == bare
+    left = await shop_session.scalar(
+        select(func.count())
+        .select_from(ModelColorPhoto)
+        .where(ModelColorPhoto.model_id == model.id)
+    )
+    assert int(left or 0) == 0
+    listed = await admin.models(category.id)
+    assert listed[0].colors_with_photo == 0
