@@ -2,14 +2,15 @@
 
 Запросов к базе здесь нет. Остаток — StockLoader, шаги — Pipeline,
 карточка — CardPresenter, удержание — ReservationService, рассылка — StaffNotifier.
+Id сообщений текущего альбома лежат в FSM под ключом album.
 """
 
 from dataclasses import dataclass
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
@@ -18,7 +19,7 @@ from keyboards.catalog import confirm_keyboard, order_keyboard, step_keyboard
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
-from services.catalog.photo import photo_for
+from services.catalog.photo import photo_for, photos_for
 from services.catalog.pipeline import Pipeline
 from services.catalog.reservation import ReservationService
 from services.catalog.sections import SectionSpec, section_spec
@@ -131,28 +132,102 @@ def _pending(spec: SectionSpec, items: list[StockItem], selection: Selection) ->
     return None
 
 
+def _message_of(target: Message | CallbackQuery):
+    """Сообщение экрана. У колбэка его может не быть."""
+    if isinstance(target, Message):
+        return target
+    return getattr(target, "message", None)
+
+
+def _album_ids(data: dict) -> list[int]:
+    """Id альбома из FSM. Чужие значения не считаем сообщениями."""
+    raw = data.get("album") or []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item for item in raw if isinstance(item, int)]
+
+
+async def _store_selection(state: FSMContext, selection: Selection, **extra) -> None:
+    """Снимок выбора. album не затирается: «Назад» и следующий шаг снимают старый альбом."""
+    current = await state.get_data()
+    payload = selection.to_state()
+    if "album" in current:
+        payload["album"] = _album_ids(current)
+    payload.update(extra)
+    await state.set_data(payload)
+
+
+async def _forget_album(target: Message | CallbackQuery, state: FSMContext) -> None:
+    """Удаляет альбом из чата и очищает ключ album. Ошибка Telegram не останавливает экран."""
+    data = await state.get_data()
+    ids = _album_ids(data)
+    message = _message_of(target)
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    bot = getattr(message, "bot", None)
+    if ids and bot is not None and isinstance(chat_id, int):
+        try:
+            await bot.delete_messages(chat_id, ids)
+        except TelegramAPIError:
+            pass
+    await state.update_data(album=[])
+
+
+async def _start_message(
+    message: Message,
+    text: str,
+    markup: InlineKeyboardMarkup | None,
+    photo: str | None,
+    photos: tuple[str, ...],
+    state: FSMContext,
+) -> None:
+    """Первый экран по Message. Два и больше снимка — альбом, затем текст с кнопками."""
+    if photos and len(photos) >= 2:
+        sent = await message.bot.send_media_group(
+            message.chat.id,
+            [InputMediaPhoto(media=file_id) for file_id in photos],
+        )
+        await message.answer(text, reply_markup=markup)
+        await state.update_data(album=[item.message_id for item in sent])
+        return
+    if photo:
+        await message.answer_photo(photo, caption=text, reply_markup=markup)
+        return
+    await message.answer(text, reply_markup=markup)
+
+
 async def _show(
     target: Message | CallbackQuery,
     text: str,
     markup: InlineKeyboardMarkup | None,
     photo: str | None,
+    state: FSMContext,
+    *,
+    photos: tuple[str, ...],
+    album: tuple[int, ...],
 ) -> None:
     """Первый экран — новое сообщение. Дальше карточку и вопросы ведёт CardPresenter.
 
     Уже отвеченный колбэк (_ShownCallback) тоже правится через CardPresenter:
-    повторный answer() не уходит в Telegram.
+    повторный answer() не уходит в Telegram. Возвращённые id альбома пишутся в FSM.
     """
-    if not isinstance(target, Message):
-        try:
-            await _PRESENTER.show(target, text, markup, photo)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
+    if isinstance(target, Message):
+        await _start_message(target, text, markup, photo, photos, state)
         return
-    if photo:
-        await target.answer_photo(photo, caption=text, reply_markup=markup)
+    try:
+        new_album = await _PRESENTER.show(
+            target,
+            text,
+            markup,
+            photo,
+            photos=photos,
+            album=album,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
         return
-    await target.answer(text, reply_markup=markup)
+    await state.update_data(album=list(new_album))
 
 
 class _ShownCallback:
@@ -200,10 +275,19 @@ async def _show_card(
     target: Message | CallbackQuery,
     items: list[StockItem],
     selection: Selection,
-    photo: str | None,
+    state: FSMContext,
 ) -> None:
+    data = await state.get_data()
     card = ProductCard.from_items(items, selection)
-    await _show(target, card.text, order_keyboard(), photo)
+    await _show(
+        target,
+        card.text,
+        order_keyboard(),
+        photo_for(items, selection),
+        state,
+        photos=photos_for(items, selection),
+        album=tuple(data.get("album", ())),
+    )
 
 
 async def _show_next(
@@ -212,13 +296,18 @@ async def _show_next(
     selection: Selection,
     items: list[StockItem],
 ) -> None:
+    if not items:
+        await _forget_album(target, state)
     spec = _spec(selection, items)
     pipeline = Pipeline(spec)
     step = pipeline.next_step(items, selection)
-    await state.set_data(selection.to_state())
+    await _store_selection(state, selection)
+    data = await state.get_data()
+    photos = photos_for(items, selection)
+    album = tuple(data.get("album", ()))
     photo = photo_for(items, selection)
     if step is None:
-        await _show_card(target, items, selection, photo)
+        await _show_card(target, items, selection, state)
         return
     matched = pipeline.filter(items, selection)
     await _show(
@@ -226,6 +315,9 @@ async def _show_next(
         step.question(selection, matched),
         step_keyboard(step.options(matched), step.key, back=_has_progress(selection)),
         photo,
+        state,
+        photos=photos,
+        album=album,
     )
 
 
@@ -261,11 +353,10 @@ async def _notify_staff(
     if not created:
         return
     text = _staff_text(card, customer, code)
-    photos = [card.photo_file_id] if card.photo_file_id else None
     delivered = await StaffNotifier(bot, session).send(
         text,
         reservation_admin_keyboard(created[0].id),
-        photos,
+        photos=card.photo_file_ids,
     )
     if not delivered:
         return
@@ -298,6 +389,7 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
     selection = Selection(section=section)
     items = await StockLoader().load(session, section)
     # Мастер б/у и подтверждение импорта не должны остаться в state витрины.
+    await _forget_album(message, state)
     await state.clear()
     await _show_next(message, state, selection, items)
 
@@ -311,8 +403,8 @@ async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSess
         return
     items = await StockLoader().load(session, selection.section)
     if data.get("stage") == "confirm":
-        await state.set_data(selection.to_state())
-        await _show_card(callback, items, selection, photo_for(items, selection))
+        await _store_selection(state, selection)
+        await _show_card(callback, items, selection, state)
         return
     Pipeline(_spec(selection, items)).back(selection)
     await _show_next(callback, state, selection, items)
@@ -333,9 +425,8 @@ async def checkout(
         return
     items = await StockLoader().load(session, selection.section)
     card = ProductCard.from_items(items, selection)
-    data = selection.to_state()
-    data["stage"] = "confirm"
-    await state.set_data(data)
+    await _forget_album(callback, state)
+    await _store_selection(state, selection, stage="confirm")
     await callback.answer()
     await _edit_html(callback, CheckoutText.confirm(card.text), confirm_keyboard())
 
@@ -373,23 +464,14 @@ async def confirm_order(
             await callback.answer(_CANNOT_RESERVE, show_alert=True)
             await _show_next(_ShownCallback(callback.message), state, selection, fresh)
             return
-        await state.set_data(selection.to_state())
-        fresh_card = ProductCard.from_items(fresh, selection)
+        await _store_selection(state, selection)
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
-        try:
-            await _PRESENTER.show(
-                _ShownCallback(callback.message),
-                fresh_card.text,
-                order_keyboard(),
-                photo_for(fresh, selection),
-            )
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
+        await _show_card(_ShownCallback(callback.message), fresh, selection, state)
         return
     order_no = int(created[0].order_no or created[0].id)
     code = order_code(order_no)
     await session.commit()
+    await _forget_album(callback, state)
     await state.clear()
     await session.refresh(customer)
     for row in created:
