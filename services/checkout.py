@@ -21,9 +21,9 @@ class CheckoutText:
         return f"Проверьте заявку\n\n{text}\n\nПодтвердить?"
 
     @staticmethod
-    def accepted_caption(head_lines: Sequence[str], order_no: int | str) -> str:
+    def accepted_caption(head_lines: Sequence[str], code: str) -> str:
         instruction = _instruction()
-        title = f"Заявка №{html.escape(str(order_no))} принята"
+        title = f"Заявка {html.escape(code)} принята"
         tail = f"\n\n{instruction}"
         room = _CAPTION_LIMIT - len(title) - len("\n\n") - len(tail)
         body = _clip("\n".join(html.escape(line.strip()) for line in head_lines).strip(), room)
