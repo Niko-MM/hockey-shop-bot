@@ -55,6 +55,7 @@ class CardPresenter:
     Было текстом, а у карточки есть фото — старое сообщение удаляется, фото уходит новым.
     Уже стоит фото этой модели — меняется подпись. Другое фото — кадр через edit_media.
     С фото возвращаемся к вопросу без картинки — старое удаляется и уходит текст.
+    Битый file_id (TelegramBadRequest, кроме «message is not modified») — тот же текст.
     """
 
     async def show(
@@ -70,16 +71,19 @@ class CardPresenter:
             return
         current = _photo_ids(message)
         if photo:
-            if not current:
-                await _replace(message, text, markup, photo)
-                return
-            if photo in current:
-                await message.edit_caption(caption=text, reply_markup=markup)
-                return
-            await message.edit_media(
-                InputMediaPhoto(media=photo, caption=text),
-                reply_markup=markup,
-            )
+            try:
+                if not current:
+                    await _replace(message, text, markup, photo)
+                elif photo in current:
+                    await message.edit_caption(caption=text, reply_markup=markup)
+                else:
+                    await message.edit_media(
+                        InputMediaPhoto(media=photo, caption=text),
+                        reply_markup=markup,
+                    )
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    await _replace(message, text, markup, None)
             return
         if current:
             await _replace(message, text, markup, None)

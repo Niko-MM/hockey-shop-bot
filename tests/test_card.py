@@ -3,6 +3,8 @@
 from urllib.parse import quote
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage
 
 from config import settings
 from keyboards.callbacks import CatalogCB
@@ -151,6 +153,51 @@ async def test_text_message_is_replaced_with_photo():
 
     assert callback.answered
     assert message.calls == [("delete",), ("answer_photo", "AgAC", "карточка", "kb")]
+
+
+@pytest.mark.asyncio
+async def test_bad_photo_falls_back_to_text():
+    """Битый file_id на answer_photo — тот же текст и кнопки уходят обычным сообщением."""
+
+    class _BadPhoto(_Message):
+        async def answer_photo(self, photo, caption=None, reply_markup=None) -> None:
+            self.calls.append(("answer_photo", photo, caption, reply_markup))
+            raise TelegramBadRequest(
+                method=SendMessage(chat_id=1, text=caption or ""),
+                message="Bad Request: wrong file identifier specified",
+            )
+
+    message = _BadPhoto()
+    callback = _Callback(message)
+
+    await CardPresenter().show(callback, "карточка", "kb", photo="AgAC")
+
+    assert message.calls == [
+        ("delete",),
+        ("answer_photo", "AgAC", "карточка", "kb"),
+        ("delete",),
+        ("answer", "карточка", "kb"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unchanged_photo_caption_is_left_alone():
+    """«message is not modified» на подписи фото не сбрасывает карточку в текст."""
+
+    class _SameCaption(_Message):
+        async def edit_caption(self, caption=None, reply_markup=None) -> None:
+            self.calls.append(("edit_caption", caption, reply_markup))
+            raise TelegramBadRequest(
+                method=SendMessage(chat_id=1, text=caption or ""),
+                message="Bad Request: message is not modified",
+            )
+
+    message = _SameCaption([_Photo("AgAC")])
+    callback = _Callback(message)
+
+    await CardPresenter().show(callback, "ещё", "kb", photo="AgAC")
+
+    assert message.calls == [("edit_caption", "ещё", "kb")]
 
 
 @pytest.mark.asyncio
