@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.shop_models import Brand, Category, ProductModel, ShopAdmin, ShopCity
+from db.shop_models import Brand, Category, ModelColorPhoto, ProductModel, ShopAdmin, ShopCity
 from keyboards.callbacks import OwnerCB
 from keyboards.menu import BTN_CABINET
 from keyboards.owner import (
@@ -23,6 +23,7 @@ from keyboards.owner import (
     import_sections_keyboard,
     photo_actions_keyboard,
     photo_categories_keyboard,
+    photo_colors_keyboard,
     photo_models_keyboard,
 )
 from repositories.admins import AdminRepository
@@ -269,12 +270,11 @@ async def _models_view(
     if category is None:
         return None
     models = await CatalogAdmin(session).models(category_id)
-    keyboard_rows = [(item.id, f"{item.brand_name} {item.name}", item.has_photo) for item in models]
-    if keyboard_rows:
+    if models:
         text = category.name
     else:
         text = f"В «{category.name}» нет моделей."
-    return text, photo_models_keyboard(keyboard_rows)
+    return text, photo_models_keyboard(models)
 
 
 async def _model_title(session: AsyncSession, model: ProductModel) -> str:
@@ -284,17 +284,86 @@ async def _model_title(session: AsyncSession, model: ProductModel) -> str:
     return f"{brand.name} {model.name}"
 
 
+def _value_id(extra: str) -> int:
+    try:
+        parsed = int(extra)
+    except ValueError:
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+async def _color_file_id(session: AsyncSession, model_id: int, value_id: int) -> str | None:
+    return await session.scalar(
+        select(ModelColorPhoto.file_id).where(
+            ModelColorPhoto.model_id == model_id,
+            ModelColorPhoto.value_id == value_id,
+        )
+    )
+
+
+async def _bound_caption(session: AsyncSession, model: ProductModel, value_id: int) -> str | None:
+    title = await _model_title(session, model)
+    if value_id <= 0:
+        return title
+    colors = await CatalogAdmin(session).colors(model.id)
+    color = next((item for item in colors if item.value_id == value_id), None)
+    if color is None:
+        return None
+    return f"{title} · {color.value}"
+
+
+async def _remember_photo(state: FSMContext, model_id: int, value_id: int) -> None:
+    await state.set_state(AttachPhoto.photo)
+    await state.update_data(model_id=model_id, value_id=value_id)
+
+
 async def _ask_model_photo(
     message: Message,
     state: FSMContext,
     model_id: int,
+    value_id: int,
     *,
     replace: bool,
 ) -> None:
-    await state.set_state(AttachPhoto.photo)
-    await state.update_data(model_id=model_id)
+    await _remember_photo(state, model_id, value_id)
     text = "Пришли новый снимок." if replace else "Пришли снимок."
     await message.answer(text)
+
+
+async def _open_photo_slot(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+    model: ProductModel,
+    value_id: int,
+) -> None:
+    message = callback.message
+    caption = await _bound_caption(session, model, value_id)
+    if caption is None:
+        await callback.answer("Этого цвета уже нет.", show_alert=True)
+        return
+    if value_id == 0:
+        file_id = model.photo_file_id
+    else:
+        file_id = await _color_file_id(session, model.id, value_id)
+    if not file_id:
+        if not isinstance(message, Message):
+            await _remember_photo(state, model.id, value_id)
+            await callback.answer("Пришли снимок.", show_alert=True)
+            return
+        await callback.answer()
+        await _ask_model_photo(message, state, model.id, value_id, replace=False)
+        return
+    await state.clear()
+    if not isinstance(message, Message):
+        await callback.answer()
+        return
+    await callback.answer()
+    markup = photo_actions_keyboard(model.id, model.category_id, value_id)
+    try:
+        await message.answer_photo(file_id, caption=caption, reply_markup=markup)
+    except TelegramBadRequest:
+        await message.answer(f"Снимок не открылся.\n{caption}", reply_markup=markup)
 
 
 @router.message(F.text == BTN_CABINET)
@@ -645,26 +714,19 @@ async def open_model_photo(
             text, markup = await _photo_categories_view(session)
             await _show_text(message, text, markup, edit=True)
         return
-    if not model.photo_file_id:
-        if not isinstance(message, Message):
-            await state.set_state(AttachPhoto.photo)
-            await state.update_data(model_id=model.id)
-            await callback.answer("Пришли снимок.", show_alert=True)
+    if not callback_data.extra:
+        colors = await CatalogAdmin(session).colors(model.id)
+        if len(colors) >= 2:
+            await state.clear()
+            if not isinstance(message, Message):
+                await callback.answer()
+                return
+            await callback.answer()
+            title = await _model_title(session, model)
+            markup = photo_colors_keyboard(model.id, colors, model.category_id)
+            await _show_text(message, title, markup, edit=True)
             return
-        await callback.answer()
-        await _ask_model_photo(message, state, model.id, replace=False)
-        return
-    await state.clear()
-    if not isinstance(message, Message):
-        await callback.answer()
-        return
-    await callback.answer()
-    title = await _model_title(session, model)
-    markup = photo_actions_keyboard(model.id, model.category_id)
-    try:
-        await message.answer_photo(model.photo_file_id, caption=title, reply_markup=markup)
-    except TelegramBadRequest:
-        await message.answer(f"Снимок не открылся.\n{title}", reply_markup=markup)
+    await _open_photo_slot(callback, state, session, model, _value_id(callback_data.extra))
 
 
 @router.callback_query(OwnerCB.filter(F.action == "photo_new"))
@@ -676,14 +738,14 @@ async def ask_replace_photo(
     if callback_data.item_id <= 0:
         await callback.answer("Сначала выбери модель.", show_alert=True)
         return
+    value_id = _value_id(callback_data.extra)
     message = callback.message
     if not isinstance(message, Message):
-        await state.set_state(AttachPhoto.photo)
-        await state.update_data(model_id=callback_data.item_id)
+        await _remember_photo(state, callback_data.item_id, value_id)
         await callback.answer("Пришли новый снимок.", show_alert=True)
         return
     await callback.answer()
-    await _ask_model_photo(message, state, callback_data.item_id, replace=True)
+    await _ask_model_photo(message, state, callback_data.item_id, value_id, replace=True)
 
 
 @router.callback_query(OwnerCB.filter(F.action == "photo_clear"))
@@ -700,7 +762,12 @@ async def clear_model_photo(
         await callback.answer("Этой модели уже нет.", show_alert=True)
         return
     category_id = model.category_id
-    await CatalogAdmin(session).clear_photo(model.id)
+    value_id = _value_id(callback_data.extra)
+    admin = CatalogAdmin(session)
+    if value_id:
+        await admin.clear_color_photo(model.id, value_id)
+    else:
+        await admin.clear_photo(model.id)
     view = await _models_view(session, category_id)
     if view is None:
         text, markup = await _photo_categories_view(session)
@@ -724,6 +791,8 @@ async def save_model_photo(
 ) -> None:
     data = await state.get_data()
     model_id = data.get("model_id")
+    raw_value = data.get("value_id", 0)
+    value_id = raw_value if isinstance(raw_value, int) and raw_value > 0 else 0
     if not isinstance(model_id, int) or model_id <= 0:
         await state.clear()
         await message.answer("Сначала выбери модель.", reply_markup=cabinet_menu())
@@ -733,12 +802,20 @@ async def save_model_photo(
         await state.clear()
         await message.answer("Этой модели уже нет.", reply_markup=cabinet_menu())
         return
+    caption_title = await _bound_caption(session, model, value_id)
+    if caption_title is None:
+        await state.clear()
+        await message.answer("Этого цвета уже нет.", reply_markup=cabinet_menu())
+        return
     file_id = message.photo[-1].file_id
-    await CatalogAdmin(session).set_photo(model.id, file_id)
+    admin = CatalogAdmin(session)
+    if value_id:
+        await admin.set_color_photo(model.id, value_id, file_id)
+    else:
+        await admin.set_photo(model.id, file_id)
     await state.clear()
-    title = await _model_title(session, model)
-    caption = f"Фото привязано.\n{title}"
-    markup = photo_actions_keyboard(model.id, model.category_id)
+    caption = f"Фото привязано.\n{caption_title}"
+    markup = photo_actions_keyboard(model.id, model.category_id, value_id)
     try:
         await message.answer_photo(file_id, caption=caption, reply_markup=markup)
     except TelegramBadRequest:

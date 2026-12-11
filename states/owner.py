@@ -8,14 +8,12 @@ class AddAdmin(StatesGroup):
 
 
 class SheetImport(StatesGroup):
-    """Выбор листа, превью, подтверждение."""
+    """Подтверждение импорта."""
 
-    sheet = State()
-    preview = State()
     confirm = State()
 
 
 class AttachPhoto(StatesGroup):
-    """Ожидание фото для выбранной модели."""
+    """Ожидание фото. В данных: model_id и value_id (0 — общее фото)."""
 
     photo = State()
