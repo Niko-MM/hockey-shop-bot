@@ -11,6 +11,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
+    ModelColorPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -19,7 +20,14 @@ from db.shop_models import (
     Variant,
     VariantValue,
 )
-from repositories.catalog_admin import CatalogAdmin, CategoryInUseError, CategoryView, ModelView
+from repositories.catalog_admin import (
+    CatalogAdmin,
+    CategoryCard,
+    CategoryInUseError,
+    CategoryProtectedError,
+    CategoryView,
+    ModelView,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -158,8 +166,10 @@ async def test_delete_category_raises_when_reserved(shop_session):
         name="Щитки",
         section="gear",
         is_hidden=False,
+        is_system=False,
         model_count=1,
         free_count=4,
+        held_count=0,
     )
 
     with pytest.raises(CategoryInUseError, match="Скрой") as caught:
@@ -197,8 +207,10 @@ async def test_set_hidden_keeps_products(shop_session):
         name="Термо",
         section="gear",
         is_hidden=False,
+        is_system=False,
         model_count=1,
         free_count=3,
+        held_count=2,
     )
     assert await _view(admin, category.id) == shown
 
@@ -209,8 +221,10 @@ async def test_set_hidden_keeps_products(shop_session):
         name="Термо",
         section="gear",
         is_hidden=True,
+        is_system=False,
         model_count=1,
         free_count=3,
+        held_count=2,
     )
     assert await _present(shop_session, ProductModel, model.id)
     assert await _present(shop_session, ShopBatch, batch.id)
@@ -255,3 +269,85 @@ async def test_set_and_clear_photo(shop_session):
     )
     assert saved is None
     assert await admin.models(category.id) == [bare]
+
+
+async def test_empty_category_can_delete(shop_session):
+    """Пустая несистемная категория удаляется."""
+    category = await _category(shop_session, "Коньки")
+    card = await CatalogAdmin(shop_session).category_card(category.id)
+    assert card == CategoryCard(
+        id=category.id,
+        name="Коньки",
+        section="gear",
+        is_hidden=False,
+        is_system=False,
+        model_count=0,
+        models_with_photo=0,
+        variant_count=0,
+        free_count=0,
+        held_count=0,
+        reservation_count=0,
+        sold_count=0,
+        can_delete=True,
+        delete_block=None,
+    )
+
+
+async def test_sold_reservation_blocks_delete(shop_session):
+    """Проданная бронь — история: удалить нельзя, в причине число броней."""
+    category = await _category(shop_session, "Щитки")
+    _brand, model, _variant, batch, _value_id = await _linked(shop_session, category)
+    model.photo_file_id = "AgAC_pads"
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    shop_session.add(_reserve(batch, customer, ReservationStatus.SOLD))
+    await shop_session.flush()
+    card = await CatalogAdmin(shop_session).category_card(category.id)
+    assert card == CategoryCard(
+        id=category.id,
+        name="Щитки",
+        section="gear",
+        is_hidden=False,
+        is_system=False,
+        model_count=1,
+        models_with_photo=1,
+        variant_count=1,
+        free_count=4,
+        held_count=0,
+        reservation_count=1,
+        sold_count=1,
+        can_delete=False,
+        delete_block="есть история броней: 1 — только скрыть",
+    )
+
+
+async def test_system_category_cannot_delete(shop_session):
+    """«Клюшки» системные: карточка без удаления, delete_category не стирает строку."""
+    category = await _category(shop_session, "Клюшки")
+    admin = CatalogAdmin(shop_session)
+    card = await admin.category_card(category.id)
+    assert card is not None
+    assert card.is_system is True
+    assert card.can_delete is False
+    assert card.delete_block == "системная — только скрыть"
+    with pytest.raises(CategoryProtectedError, match="системная") as caught:
+        await admin.delete_category(category.id)
+    assert caught.value.category_id == category.id
+    assert await _present(shop_session, Category, category.id)
+
+
+async def test_delete_category_with_color_photo(shop_session):
+    """Фото цвета снимается до моделей и значений, IntegrityError нет."""
+    category = await _category(shop_session, "Нагрудники")
+    _brand, model, _variant, _batch, value_id = await _linked(shop_session, category)
+    photo = ModelColorPhoto(model_id=model.id, value_id=value_id, file_id="AgAC_black")
+    shop_session.add(photo)
+    await shop_session.flush()
+    photo_id = photo.id
+    category_id = category.id
+    await CatalogAdmin(shop_session).delete_category(category_id)
+    assert not await _present(shop_session, ModelColorPhoto, photo_id)
+    assert not await _present(shop_session, Category, category_id)
+    assert not await _present(shop_session, ProductModel, model.id)
+    assert not await _present(shop_session, AttributeValue, value_id)

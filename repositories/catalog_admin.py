@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
@@ -12,6 +12,7 @@ from db.shop_models import (
     Brand,
     Category,
     CategoryAttribute,
+    ModelColorPhoto,
     ProductModel,
     ReservationStatus,
     ShopBatch,
@@ -19,6 +20,7 @@ from db.shop_models import (
     Variant,
     VariantValue,
 )
+from db.shop_seed import SYSTEM_CATEGORIES
 
 
 class CategoryInUseError(Exception):
@@ -32,19 +34,64 @@ class CategoryInUseError(Exception):
         )
 
 
+class CategoryProtectedError(Exception):
+    """Системную категорию нельзя удалить. Её можно только скрыть."""
+
+    def __init__(self, category_id: int, category_name: str) -> None:
+        self.category_id = category_id
+        self.category_name = category_name
+        super().__init__(
+            f"Категорию «{category_name}» нельзя удалить: системная — только скрыть."
+        )
+
+
+def _delete_block(is_system: bool, reservation_count: int) -> str | None:
+    if is_system:
+        return "системная — только скрыть"
+    if reservation_count:
+        return f"есть история броней: {reservation_count} — только скрыть"
+    return None
+
+
 @dataclass(frozen=True)
 class CategoryView:
     """Строка списка категорий.
 
     free_count — штуки, которые ещё можно продать: остаток партий минус брони waiting.
+    held_count — штуки в бронях waiting.
     """
 
     id: int
     name: str
     section: str
     is_hidden: bool
+    is_system: bool
     model_count: int
     free_count: int
+    held_count: int
+
+
+@dataclass(frozen=True)
+class CategoryCard:
+    """Карточка категории: остатки и можно ли её удалить.
+
+    delete_block пуст, когда can_delete.
+    """
+
+    id: int
+    name: str
+    section: str
+    is_hidden: bool
+    is_system: bool
+    model_count: int
+    models_with_photo: int
+    variant_count: int
+    free_count: int
+    held_count: int
+    reservation_count: int
+    sold_count: int
+    can_delete: bool
+    delete_block: str | None
 
 
 @dataclass(frozen=True)
@@ -70,14 +117,17 @@ class CatalogAdmin:
         ).all()
         model_counts = await self._model_counts()
         free_counts = await self._free_counts()
+        held_counts = await self._held_counts()
         return [
             CategoryView(
                 id=row.id,
                 name=row.name,
                 section=row.section,
                 is_hidden=bool(row.is_hidden),
+                is_system=row.name in SYSTEM_CATEGORIES,
                 model_count=model_counts.get(row.id, 0),
                 free_count=free_counts.get(row.id, 0),
+                held_count=held_counts.get(row.id, 0),
             )
             for row in rows
         ]
@@ -94,15 +144,16 @@ class CatalogAdmin:
         await self._session.flush()
 
     async def delete_category(self, category_id: int) -> None:
-        """Удаляет категорию и каскадно модели, варианты, значения и партии.
+        """Удаляет категорию и каскадно фото цветов, модели, варианты, значения и партии.
 
-        Бронь любого статуса держит партию: иначе внешний ключ истории не даст
-        удалить. В этом случае ничего не стирает и бросает CategoryInUseError.
+        Системная — CategoryProtectedError. Есть брони — CategoryInUseError, ничего не стирает.
         Нет такой категории — ничего не делает.
         """
         category = await self._session.get(Category, category_id)
         if category is None:
             return
+        if category.name in SYSTEM_CATEGORIES:
+            raise CategoryProtectedError(category.id, category.name)
         if await self._has_reservations(category_id):
             raise CategoryInUseError(category.id, category.name)
 
@@ -117,6 +168,18 @@ class CatalogAdmin:
         attribute_ids = await self._ids(
             select(CategoryAttribute.id).where(CategoryAttribute.category_id == category_id)
         )
+        value_ids: list[int] = []
+        if attribute_ids:
+            value_ids = await self._ids(
+                select(AttributeValue.id).where(AttributeValue.attribute_id.in_(attribute_ids))
+            )
+        photo_match = []
+        if model_ids:
+            photo_match.append(ModelColorPhoto.model_id.in_(model_ids))
+        if value_ids:
+            photo_match.append(ModelColorPhoto.value_id.in_(value_ids))
+        if photo_match:
+            await self._session.execute(delete(ModelColorPhoto).where(or_(*photo_match)))
 
         if variant_ids:
             await self._session.execute(
@@ -142,6 +205,49 @@ class CatalogAdmin:
             )
         await self._session.execute(delete(Category).where(Category.id == category_id))
         await self._session.flush()
+
+    async def category_card(self, category_id: int) -> CategoryCard | None:
+        """Сводка категории. Нет такой — None."""
+        category = await self._session.get(Category, category_id)
+        if category is None:
+            return None
+        is_system = category.name in SYSTEM_CATEGORIES
+        model_count = await self._count(
+            select(func.count())
+            .select_from(ProductModel)
+            .where(ProductModel.category_id == category_id)
+        )
+        models_with_photo = await self._count(
+            select(func.count())
+            .select_from(ProductModel)
+            .where(
+                ProductModel.category_id == category_id,
+                ProductModel.photo_file_id.is_not(None),
+            )
+        )
+        variant_count = await self._count(
+            select(func.count())
+            .select_from(Variant)
+            .join(ProductModel, ProductModel.id == Variant.model_id)
+            .where(ProductModel.category_id == category_id)
+        )
+        reservation_count, sold_count = await self._reservation_totals(category_id)
+        return CategoryCard(
+            id=category.id,
+            name=category.name,
+            section=category.section,
+            is_hidden=bool(category.is_hidden),
+            is_system=is_system,
+            model_count=model_count,
+            models_with_photo=models_with_photo,
+            variant_count=variant_count,
+            free_count=(await self._free_counts()).get(category_id, 0),
+            held_count=(await self._held_counts()).get(category_id, 0),
+            reservation_count=reservation_count,
+            sold_count=sold_count,
+            can_delete=not is_system and reservation_count == 0,
+            delete_block=_delete_block(is_system, reservation_count),
+        )
 
     async def models(self, category_id: int) -> list[ModelView]:
         """Модели категории по имени фирмы и модели. has_photo — есть ли photo_file_id."""
@@ -188,6 +294,42 @@ class CatalogAdmin:
             )
         ).all()
         return {category_id: int(count) for category_id, count in rows}
+
+    async def _held_counts(self) -> dict[int, int]:
+        """Штуки в бронях waiting."""
+        rows = (
+            await self._session.execute(
+                select(
+                    ProductModel.category_id,
+                    func.coalesce(func.sum(ShopReservation.quantity), 0),
+                )
+                .select_from(ShopReservation)
+                .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)
+                .join(Variant, Variant.id == ShopBatch.variant_id)
+                .join(ProductModel, ProductModel.id == Variant.model_id)
+                .where(ShopReservation.status == ReservationStatus.WAITING)
+                .group_by(ProductModel.category_id)
+            )
+        ).all()
+        return {category_id: int(count) for category_id, count in rows}
+
+    async def _reservation_totals(self, category_id: int) -> tuple[int, int]:
+        """Число броней категории и сколько из них продано."""
+        sold = case((ShopReservation.status == ReservationStatus.SOLD, 1), else_=0)
+        total, sold_count = (
+            await self._session.execute(
+                select(func.count(ShopReservation.id), func.coalesce(func.sum(sold), 0))
+                .select_from(ShopReservation)
+                .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)
+                .join(Variant, Variant.id == ShopBatch.variant_id)
+                .join(ProductModel, ProductModel.id == Variant.model_id)
+                .where(ProductModel.category_id == category_id)
+            )
+        ).one()
+        return int(total), int(sold_count)
+
+    async def _count(self, statement) -> int:
+        return int(await self._session.scalar(statement) or 0)
 
     async def _free_counts(self) -> dict[int, int]:
         """Остаток минус штуки в бронях waiting. По партии ниже нуля не уходим."""
