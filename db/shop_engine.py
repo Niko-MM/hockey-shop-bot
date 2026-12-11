@@ -34,6 +34,8 @@ def _migrate_shop_schema(sync_conn) -> None:
     """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет."""
     # Таблицы ещё нет — фото переносим один раз. Иначе очищенные снимки вернулись бы.
     fresh = not inspect(sync_conn).has_table("model_photos")
+    # Покупателей копируем один раз, чтобы список не был пустым. Повтор не возвращает удалённых.
+    fresh_users = not inspect(sync_conn).has_table("bot_users")
     ShopBase.metadata.create_all(sync_conn)
     if fresh:
         sync_conn.execute(
@@ -49,6 +51,30 @@ def _migrate_shop_schema(sync_conn) -> None:
                 "SELECT model_id, value_id, file_id, 0 FROM model_color_photos"
             )
         )
+    if fresh_users:
+        customer_columns = {
+            column["name"] for column in inspect(sync_conn).get_columns("customers")
+        }
+        # created_at в customers нет — оба времени ставим сейчас. Если колонка появится, берём её.
+        if "created_at" in customer_columns:
+            sync_conn.execute(
+                text(
+                    "INSERT OR IGNORE INTO bot_users "
+                    "(telegram_id, full_name, username, first_seen_at, last_seen_at) "
+                    "SELECT telegram_id, name, username, "
+                    "COALESCE(created_at, CURRENT_TIMESTAMP), "
+                    "COALESCE(created_at, CURRENT_TIMESTAMP) FROM customers"
+                )
+            )
+        else:
+            sync_conn.execute(
+                text(
+                    "INSERT OR IGNORE INTO bot_users "
+                    "(telegram_id, full_name, username, first_seen_at, last_seen_at) "
+                    "SELECT telegram_id, name, username, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP "
+                    "FROM customers"
+                )
+            )
     category_columns = {column["name"] for column in inspect(sync_conn).get_columns("categories")}
     if "is_hidden" not in category_columns:
         sync_conn.execute(

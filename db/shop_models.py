@@ -243,6 +243,28 @@ class ShopAdmin(ShopBase):
     )
 
 
+class BotUser(ShopBase):
+    """Кто открывал бота. Ключ — telegram_id, даже если покупки ещё не было."""
+
+    __tablename__ = "bot_users"
+
+    telegram_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    username: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
 class Customer(ShopBase):
     """Покупатель. Узнаём по telegram_id, когда он нажал /start."""
 
