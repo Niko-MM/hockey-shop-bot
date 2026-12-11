@@ -404,6 +404,17 @@ async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSess
     items = await StockLoader().load(session, selection.section)
     if data.get("stage") == "confirm":
         await _store_selection(state, selection)
+        if len(photos_for(items, selection)) >= 2:
+            card = ProductCard.from_items(items, selection)
+            await callback.answer()
+            message = callback.message
+            if message is not None:
+                try:
+                    await message.edit_text(card.text, reply_markup=order_keyboard())
+                except TelegramBadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        raise
+            return
         await _show_card(callback, items, selection, state)
         return
     Pipeline(_spec(selection, items)).back(selection)
@@ -425,7 +436,6 @@ async def checkout(
         return
     items = await StockLoader().load(session, selection.section)
     card = ProductCard.from_items(items, selection)
-    await _forget_album(callback, state)
     await _store_selection(state, selection, stage="confirm")
     await callback.answer()
     await _edit_html(callback, CheckoutText.confirm(card.text), confirm_keyboard())
@@ -471,7 +481,6 @@ async def confirm_order(
     order_no = int(created[0].order_no or created[0].id)
     code = order_code(order_no)
     await session.commit()
-    await _forget_album(callback, state)
     await state.clear()
     await session.refresh(customer)
     for row in created:
