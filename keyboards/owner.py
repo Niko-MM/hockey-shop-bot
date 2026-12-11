@@ -2,7 +2,9 @@
 
 action:
 menu — «« Кабинет» и «Отмена» импорта;
+cabinet — «« Кабинет» с экрана статистики;
 admins, import, categories — пункты кабинета;
+stats (item_id = 7 | 30 | 0) — период статистики; 0 — всё время;
 adm_del (item_id = telegram_id), adm_add — админы;
 sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
@@ -51,12 +53,35 @@ def _back(builder: InlineKeyboardBuilder) -> None:
 
 
 def cabinet_menu() -> InlineKeyboardMarkup:
-    """Корень кабинета: админы, импорт, категории."""
+    """Корень кабинета: админы, импорт, категории, статистика."""
     builder = InlineKeyboardBuilder()
     builder.button(text="Админы", callback_data=OwnerCB(action="admins").pack())
     builder.button(text="Импорт", callback_data=OwnerCB(action="import").pack())
     builder.button(text="Категории", callback_data=OwnerCB(action="categories").pack())
+    builder.button(
+        text="📊 Статистика",
+        callback_data=OwnerCB(action="stats", item_id=30).pack(),
+    )
     builder.adjust(1)
+    return builder.as_markup()
+
+
+def stats_keyboard(active_days: int) -> InlineKeyboardMarkup:
+    """Период статистики. Выбранный пункт отмечен точками, снизу — кабинет."""
+    builder = InlineKeyboardBuilder()
+    periods = (
+        (7, "7 дней"),
+        (30, "30 дней"),
+        (0, "Всё время"),
+    )
+    for days, title in periods:
+        label = f"· {title} ·" if days == active_days else title
+        builder.button(
+            text=label,
+            callback_data=OwnerCB(action="stats", item_id=days).pack(),
+        )
+    builder.button(text=_BACK, callback_data=OwnerCB(action="cabinet").pack())
+    builder.adjust(3, 1)
     return builder.as_markup()
 
 

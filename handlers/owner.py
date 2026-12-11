@@ -1,4 +1,4 @@
-"""Кабинет владельца: админы, импорт каталога, категории и фото моделей."""
+"""Кабинет владельца: админы, импорт каталога, категории, фото моделей и статистика."""
 
 import asyncio
 
@@ -34,6 +34,7 @@ from keyboards.owner import (
     photo_collect_keyboard,
     photo_colors_keyboard,
     photo_models_keyboard,
+    stats_keyboard,
 )
 from repositories.admins import AdminRepository
 from repositories.catalog_admin import (
@@ -44,6 +45,7 @@ from repositories.catalog_admin import (
     CategoryView,
 )
 from repositories.catalog_writer import CatalogWriter
+from repositories.stats import StatsRepository, format_stats
 from services.import_schema import AccessoriesSchema, GearSchema, SticksSchema
 from services.sheet_import import ImportPreview, SheetImporter
 from states.owner import AddAdmin, AttachPhoto, SheetImport
@@ -477,13 +479,39 @@ async def open_cabinet(message: Message, state: FSMContext) -> None:
     await message.answer("Кабинет", reply_markup=cabinet_menu())
 
 
-@router.callback_query(OwnerCB.filter(F.action == "menu"))
+@router.callback_query(OwnerCB.filter(F.action.in_({"menu", "cabinet"})))
 async def back_to_cabinet(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await callback.answer()
     message = callback.message
     if isinstance(message, Message):
         await _show_text(message, "Кабинет", cabinet_menu(), edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "stats"))
+async def show_stats(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    if callback_data.item_id == 0:
+        days = None
+        label = "За всё время"
+    else:
+        days = callback_data.item_id
+        label = f"За {days} дней"
+    summary = await StatsRepository(session).summary(days)
+    text = format_stats(summary, label)
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    try:
+        await message.edit_text(text, reply_markup=stats_keyboard(callback_data.item_id))
+    except TelegramBadRequest:
+        return
 
 
 @router.callback_query(OwnerCB.filter(F.action == "admins"))
