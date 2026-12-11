@@ -2,7 +2,7 @@
 
 action:
 menu — «« Кабинет» и «Отмена» импорта;
-admins, import, categories, photos — пункты кабинета;
+admins, import, categories — пункты кабинета;
 adm_del (item_id = telegram_id), adm_add — админы;
 sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
@@ -49,12 +49,11 @@ def _back(builder: InlineKeyboardBuilder) -> None:
 
 
 def cabinet_menu() -> InlineKeyboardMarkup:
-    """Корень кабинета: админы, импорт, категории, фото моделей."""
+    """Корень кабинета: админы, импорт, категории."""
     builder = InlineKeyboardBuilder()
     builder.button(text="Админы", callback_data=OwnerCB(action="admins").pack())
     builder.button(text="Импорт", callback_data=OwnerCB(action="import").pack())
     builder.button(text="Категории", callback_data=OwnerCB(action="categories").pack())
-    builder.button(text="Фото моделей", callback_data=OwnerCB(action="photos").pack())
     builder.adjust(1)
     return builder.as_markup()
 
