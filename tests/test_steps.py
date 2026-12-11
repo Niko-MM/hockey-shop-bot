@@ -121,6 +121,43 @@ def test_qty_is_capped_by_max_and_stock():
     assert QtyStep(3).question(Selection(section="sticks"), short) == "JetSpeed. Сколько клюшек?"
 
 
+def test_question_lists_model_and_picked_values():
+    """После хвата и загиба вопрос флекса содержит оба. Вопрос загиба не показывает флекс."""
+    grip_id, curve_id, flex_id = 3, 4, 5
+    items = [
+        _item(
+            model_name="Vapor 3X",
+            values={
+                flex_id: (50, "Флекс", "70"),
+                grip_id: (30, "Хват", "левый"),
+                curve_id: (40, "Загиб", "P28"),
+            },
+        )
+    ]
+
+    curve_text = AttributeStep(curve_id, "Загиб").question(
+        Selection(section="sticks", picked=[(grip_id, 30)]),
+        items,
+    )
+    assert curve_text == "Vapor 3X · левый. Какой загиб?"
+    assert "флекс" not in curve_text.casefold()
+
+    flex_text = AttributeStep(flex_id, "Флекс").question(
+        Selection(section="sticks", picked=[(grip_id, 30), (curve_id, 40)]),
+        items,
+    )
+    assert flex_text == "Vapor 3X · левый · P28. Какой флекс?"
+
+    qty_text = QtyStep(3).question(
+        Selection(
+            section="sticks",
+            picked=[(grip_id, 30), (curve_id, 40), (flex_id, 50)],
+        ),
+        items,
+    )
+    assert qty_text == "Vapor 3X · левый · P28 · 70. Сколько клюшек?"
+
+
 def test_empty_items_say_nothing_in_stock():
     """Нет позиций — не «какая фирма», а «Пока нет»."""
     selection = Selection(section="sticks")

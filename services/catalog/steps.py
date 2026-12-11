@@ -68,11 +68,14 @@ def _group(items: list[StockItem], identify) -> list[tuple[int, str, int]]:
     return [(item_id, name, qty) for item_id, (name, qty) in buckets.items() if qty > 0]
 
 
-def _attr_text(item: StockItem, attr_name: str) -> str | None:
-    for _value_id, name, value in item.values.values():
-        if name == attr_name:
-            return value
-    return None
+def _picked_title(item: StockItem, selection: Selection) -> str:
+    """Модель и уже выбранные значения в порядке selection.picked."""
+    parts = [item.model_name]
+    for attr_id, _value_id in selection.picked:
+        slot = item.values.get(attr_id)
+        if slot is not None:
+            parts.append(slot[2])
+    return " · ".join(parts)
 
 
 class Step(ABC):
@@ -195,13 +198,8 @@ class AttributeStep(Step):
     def question(self, selection: Selection, items: list[StockItem]) -> str:
         if not items:
             return empty_text(selection.section)
-        model = items[0].model_name
-        if self.attr_name == "Загиб":
-            flex = _attr_text(items[0], "Флекс")
-            if flex:
-                return f"{model} · флекс {flex}. Какой загиб?"
         ask = _ASK.get(self.attr_name, f"{self.attr_name}?")
-        return f"{model}. {ask}"
+        return f"{_picked_title(items[0], selection)}. {ask}"
 
     def options(self, items: list[StockItem]) -> list[Option]:
         rows = _group(items, self._value)
@@ -243,10 +241,10 @@ class QtyStep(Step):
     def question(self, selection: Selection, items: list[StockItem]) -> str:
         if not items:
             return empty_text(selection.section)
-        model = items[0].model_name
+        title = _picked_title(items[0], selection)
         if selection.section == "sticks":
-            return f"{model}. Сколько клюшек?"
-        return f"{model}. Сколько?"
+            return f"{title}. Сколько клюшек?"
+        return f"{title}. Сколько?"
 
     def options(self, items: list[StockItem]) -> list[Option]:
         free = sum(item.free for item in items)
