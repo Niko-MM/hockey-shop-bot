@@ -1,11 +1,11 @@
 from aiogram import Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, ReplyKeyboardMarkup
+from aiogram.types import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from keyboards.menu import SWITCH_TEXT, buyer_menu, owner_menu, staff_menu
+from keyboards.menu import SWITCH_TEXT, menu_for
 from repositories.admins import AdminRepository
 from utils.access import Role, RoleResolver
 
@@ -25,30 +25,22 @@ async def _role(message: Message, session: AsyncSession) -> Role:
     return await RoleResolver.role_of(session, user.id)
 
 
-def _menu(role: Role) -> ReplyKeyboardMarkup:
-    if role is Role.OWNER:
-        return owner_menu()
-    if role is Role.ADMIN:
-        return staff_menu()
-    return buyer_menu()
-
-
 @router.message(CommandStart())
 async def cmd_start(message: Message, session: AsyncSession) -> None:
     role = await _role(message, session)
     if role is Role.OWNER:
         await AdminRepository(session).bootstrap(settings.admin_ids)
     if role is Role.BUYER:
-        await message.answer(_WELCOME, reply_markup=buyer_menu(), parse_mode="HTML")
+        await message.answer(_WELCOME, reply_markup=menu_for(role), parse_mode="HTML")
         return
-    await message.answer(SWITCH_TEXT, reply_markup=_menu(role))
+    await message.answer(SWITCH_TEXT, reply_markup=menu_for(role))
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext, session: AsyncSession) -> None:
     await state.clear()
     role = await _role(message, session)
-    await message.answer("Отменил.", reply_markup=_menu(role))
+    await message.answer("Отменил.", reply_markup=menu_for(role))
 
 
 @router.message(Command("boss"))
@@ -58,7 +50,7 @@ async def cmd_boss(message: Message, state: FSMContext, session: AsyncSession) -
         await message.answer("Нет доступа.")
         return
     await state.clear()
-    await message.answer(SWITCH_TEXT, reply_markup=owner_menu())
+    await message.answer(SWITCH_TEXT, reply_markup=menu_for(role))
 
 
 @router.message(Command("admin"))
@@ -66,6 +58,6 @@ async def cmd_admin(message: Message, state: FSMContext, session: AsyncSession) 
     await state.clear()
     role = await _role(message, session)
     if role is Role.BUYER:
-        await message.answer("Нет доступа.", reply_markup=buyer_menu())
+        await message.answer("Нет доступа.", reply_markup=menu_for(role))
         return
-    await message.answer(SWITCH_TEXT, reply_markup=_menu(role))
+    await message.answer(SWITCH_TEXT, reply_markup=menu_for(role))

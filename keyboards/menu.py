@@ -1,5 +1,7 @@
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
+from utils.access import Role
+
 SWITCH_TEXT = "\u2060"
 
 BTN_SALE = "Продажа"
@@ -73,3 +75,11 @@ def buyer_menu() -> ReplyKeyboardMarkup:
         [KeyboardButton(text=BTN_GEAR), KeyboardButton(text=BTN_ACCESSORIES)],
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def menu_for(role: Role) -> ReplyKeyboardMarkup:
+    if role is Role.OWNER:
+        return owner_menu()
+    if role is Role.ADMIN:
+        return staff_menu()
+    return buyer_menu()
