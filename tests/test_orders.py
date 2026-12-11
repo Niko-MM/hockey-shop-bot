@@ -311,6 +311,7 @@ async def test_waiting_merges_shop_and_used_oldest_first(shop_session):
     )
     shop_session.add_all([waiting_shop, sold_shop])
     stick = UsedStick(
+        id=16,
         kind="player",
         grip="left",
         price=Decimal("2500.00"),
@@ -342,13 +343,15 @@ async def test_waiting_merges_shop_and_used_oldest_first(shop_session):
     ]
     assert views[0].created_at < views[1].created_at
     assert views[0].customer_label == "неизвестен"
-    assert views[0].title == f"Клюшка {stick.id:04d} · Полевая · Левый"
+    assert views[0].title == "Б/у · Полевая · Левый"
     assert views[0].amount == Decimal("2500.00")
     assert views[1].customer_label == "Иван (@ivan)"
-    assert views[1].title == "Bauer · Hyperlite · Флекс: 70"
+    assert views[1].title == "Bauer · Hyperlite · 70"
     assert views[1].amount == Decimal("20000.00")
     assert views[0].photo_file_id is None
-    assert views[0].key == waiting_used.id
+    assert views[0].key == stick.id
+    assert views[0].order_id == waiting_used.id
+    assert views[0].key != views[0].order_id
     assert views[0].quantity == 1
     assert views[1].lines == ("Флекс: 70",)
     assert views[1].quantity == 2
@@ -453,6 +456,7 @@ async def test_shop_photo_falls_back_to_model(shop_session):
 
 async def test_used_without_photo_is_none(shop_session):
     stick = UsedStick(
+        id=9,
         kind="goalie",
         grip="right",
         price=Decimal("1800.00"),
@@ -468,7 +472,9 @@ async def test_used_without_photo_is_none(shop_session):
     view = (await OrdersRepository(shop_session).waiting())[0]
 
     assert view.kind == "used"
-    assert view.key == order.id
+    assert view.key == stick.id
+    assert view.order_id == order.id
+    assert view.title == "Б/у · Вратарская · Правый"
     assert view.photo_file_id is None
     assert view.lines == ()
     assert view.quantity == 1
@@ -499,3 +505,85 @@ async def test_used_photo_is_first_by_position(shop_session):
     view = (await OrdersRepository(shop_session).waiting())[0]
 
     assert view.photo_file_id == "first"
+
+
+async def _attribute(session, category_id: int, name: str):
+    row = await session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category_id,
+            CategoryAttribute.name == name,
+        )
+    )
+    assert row is not None
+    return row
+
+
+async def _bind(session, variant_id: int, attribute: CategoryAttribute, value: str) -> None:
+    row = AttributeValue(attribute_id=attribute.id, value=value)
+    session.add(row)
+    await session.flush()
+    session.add(
+        VariantValue(
+            variant_id=variant_id,
+            attribute_id=attribute.id,
+            value_id=row.id,
+        )
+    )
+
+
+async def test_shop_title_is_brand_model_and_values(shop_session):
+    city = ShopCity(name="Магазин")
+    brand = Brand(name="Bauer")
+    shop_session.add_all([city, brand])
+    await shop_session.flush()
+    category = await shop_session.scalar(select(Category).where(Category.name == "Перчатки"))
+    assert category is not None
+    size = await _attribute(shop_session, category.id, "Размер")
+    color = await _attribute(shop_session, category.id, "Цвет")
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Vapor")
+    customer = Customer(telegram_id=601, name="Пётр", username="petr")
+    shop_session.add_all([model, customer])
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=2, signature="vapor")
+    await _bind(shop_session, batch.variant_id, size, "L")
+    await _bind(shop_session, batch.variant_id, color, "чёрный")
+    reservation = _reserve(batch, customer, 1, 12)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.title == "Bauer · Vapor · L · чёрный"
+    assert view.lines == ("Размер: L", "Цвет: чёрный")
+
+
+async def test_shop_title_skips_standard_model_and_values(shop_session):
+    city = ShopCity(name="Магазин")
+    brand = Brand(name="CCM")
+    shop_session.add_all([city, brand])
+    await shop_session.flush()
+    category = await shop_session.scalar(select(Category).where(Category.name == "Термо"))
+    assert category is not None
+    size = await _attribute(shop_session, category.id, "Размер")
+    color = CategoryAttribute(category_id=category.id, name="Цвет", position=1)
+    shop_session.add(color)
+    await shop_session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Стандарт")
+    customer = Customer(telegram_id=602, name="Олег", username=None)
+    shop_session.add_all([model, customer])
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=1, signature="thermo")
+    await _bind(shop_session, batch.variant_id, size, "L")
+    await _bind(shop_session, batch.variant_id, color, "STANDARD")
+    reservation = _reserve(batch, customer, 1, 13)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.title == "CCM · L"
+    assert view.lines == ("Размер: L", "Цвет: STANDARD")

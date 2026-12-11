@@ -33,6 +33,7 @@ from db.shop_models import (
 
 _USED_KIND = {"player": "Полевая", "goalie": "Вратарская"}
 _USED_GRIP = {"left": "Левый", "right": "Правый"}
+_HIDDEN_VALUES = frozenset({"стандарт", "standard"})
 
 
 @dataclass(frozen=True)
@@ -105,10 +106,24 @@ def _order_key(reservation: ShopReservation) -> int:
     return reservation.id
 
 
+def _is_hidden_value(value: str) -> bool:
+    text = value.strip()
+    return not text or text.casefold() in _HIDDEN_VALUES
+
+
+def _shop_title(brand: str, model: str, values: list[str]) -> str:
+    """«Фирма · Модель · значения». Модель и значения «Стандарт» не попадают в заголовок."""
+    parts = [brand]
+    if not _is_hidden_value(model):
+        parts.append(model.strip())
+    parts.extend(value.strip() for value in values if not _is_hidden_value(value))
+    return " · ".join(parts)
+
+
 def _used_title(stick: UsedStick) -> str:
     kind = _USED_KIND.get(stick.kind, stick.kind)
     grip = _USED_GRIP.get(stick.grip, stick.grip)
-    return f"Клюшка {stick.id:04d} · {kind} · {grip}"
+    return f"Б/у · {kind} · {grip}"
 
 
 class OrdersRepository:
@@ -253,7 +268,8 @@ class OrdersRepository:
         for key, group in grouped.items():
             group.sort(key=lambda item: item[0].id)
             reservation, customer, brand, model, model_id, model_photo, variant_id = group[0]
-            attr_lines = tuple(lines.get(variant_id, []))
+            attrs = lines.get(variant_id, [])
+            attr_lines = tuple(f"{name}: {value}" for name, value in attrs)
             value_id = color_values.get(variant_id)
             photo = color_photos.get((model_id, value_id)) if value_id is not None else None
             views.append(
@@ -263,7 +279,7 @@ class OrdersRepository:
                     key=key,
                     customer_label=_customer_label(customer),
                     customer_username=_customer_username(customer),
-                    title=" · ".join([f"{brand} · {model}", *attr_lines]),
+                    title=_shop_title(brand, model, [value for _, value in attrs]),
                     lines=attr_lines,
                     quantity=sum(item[0].quantity for item in group),
                     amount=sum(
@@ -290,7 +306,7 @@ class OrdersRepository:
             OrderView(
                 kind="used",
                 order_id=order.id,
-                key=order.id,
+                key=stick.id,
                 customer_label=_customer_label(customer),
                 customer_username=_customer_username(customer),
                 title=_used_title(stick),
@@ -303,7 +319,7 @@ class OrdersRepository:
             for order, stick, customer in rows
         ]
 
-    async def _attribute_lines(self, variant_ids: set[int]) -> dict[int, list[str]]:
+    async def _attribute_lines(self, variant_ids: set[int]) -> dict[int, list[tuple[str, str]]]:
         if not variant_ids:
             return {}
         rows = (
@@ -315,9 +331,9 @@ class OrdersRepository:
                 .order_by(CategoryAttribute.position, VariantValue.id)
             )
         ).all()
-        grouped: dict[int, list[str]] = {}
+        grouped: dict[int, list[tuple[str, str]]] = {}
         for variant_id, name, value in rows:
-            grouped.setdefault(variant_id, []).append(f"{name}: {value}")
+            grouped.setdefault(variant_id, []).append((name, value))
         return grouped
 
     async def _color_value_ids(self, variant_ids: set[int]) -> dict[int, int]:
