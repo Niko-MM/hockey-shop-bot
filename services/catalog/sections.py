@@ -1,8 +1,7 @@
 """Разделы витрины: порядок вопросов и сколько штук можно взять за раз.
 
 Поля «Формы» приходят из CategoryAttribute по position, их список не зашит.
-У клюшек поля фиксированы: хват, цвет, флекс, загиб.
-Вратарские — отдельная строка-заглушка, товара там нет.
+У клюшек сначала категория, поля фиксированы: хват, загиб, флекс, цвет.
 """
 
 from __future__ import annotations
@@ -22,11 +21,7 @@ from services.catalog.steps import (
 )
 
 # Имена и порядок. id полей берём из категории «Клюшки», не из констант.
-STICK_ATTRIBUTE_NAMES = ("Хват", "Цвет", "Флекс", "Загиб")
-
-# Отдельная строка на экране фирм. Bauer и CCM — подписи кнопок, не бренды каталога.
-GOALIE_STUB = "Вратарские клюшки"
-GOALIE_BRANDS = ("Bauer", "CCM")
+STICK_ATTRIBUTE_NAMES = ("Хват", "Загиб", "Флекс", "Цвет")
 
 
 class CategoryField(Protocol):
@@ -41,7 +36,6 @@ class CategoryField(Protocol):
 class SectionSpec:
     """Готовый раздел: заголовок, шаги по порядку и потолок количества.
 
-    goalie_stub заполнен только у клюшек.
     max_qty is None — штук можно взять столько, сколько свободно.
     """
 
@@ -49,17 +43,11 @@ class SectionSpec:
     title: str
     steps: tuple[Step, ...]
     max_qty: int | None
-    goalie_stub: str | None = None
 
 
 def sticks_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
-    """Клюшки: фирма, модель, хват, цвет, флекс, загиб, количество до 3."""
-    return _spec(
-        "sticks",
-        _stick_steps(attributes),
-        max_qty=3,
-        goalie_stub=GOALIE_STUB,
-    )
+    """Клюшки: категория, фирма, модель, хват, загиб, флекс, цвет, количество до 3."""
+    return _spec("sticks", _stick_steps(attributes), max_qty=3)
 
 
 def gear_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
@@ -92,24 +80,17 @@ def section_spec(section: str, attributes: Sequence[CategoryField] = ()) -> Sect
     raise ValueError(f"Неизвестный раздел: {section}")
 
 
-def goalie_stub_text(brand: str) -> str:
-    """Экран вратарской фирмы. Остатка нет, это пока заглушка."""
-    return f"{GOALIE_STUB} · {brand}.\n\nПока нет."
-
-
 def _spec(
     section: str,
     steps: list[Step],
     *,
     max_qty: int | None,
-    goalie_stub: str | None = None,
 ) -> SectionSpec:
     return SectionSpec(
         section=section,
         title=SECTION_TITLES[section],
         steps=tuple(steps),
         max_qty=max_qty,
-        goalie_stub=goalie_stub,
     )
 
 
@@ -120,4 +101,4 @@ def _stick_steps(attributes: Sequence[CategoryField]) -> list[Step]:
         for name in STICK_ATTRIBUTE_NAMES
         if name in by_name
     ]
-    return [BrandStep(), ModelStep(), *fields, QtyStep(3)]
+    return [CategoryStep(), BrandStep(), ModelStep(), *fields, QtyStep(3)]

@@ -1,17 +1,10 @@
-"""Разделы: у шлема поля категории, у клюшек фиксированный порядок и заглушка вратарей."""
+"""Разделы: у шлема поля категории, у клюшек категория и фиксированный порядок полей."""
 
 import pytest
 from sqlalchemy import select
 
 from db.shop_models import Category, CategoryAttribute
-from services.catalog.sections import (
-    GOALIE_BRANDS,
-    GOALIE_STUB,
-    accessories_spec,
-    gear_spec,
-    goalie_stub_text,
-    sticks_spec,
-)
+from services.catalog.sections import accessories_spec, gear_spec, sticks_spec
 from services.catalog.steps import AttributeStep, QtyStep
 
 
@@ -35,7 +28,6 @@ async def test_helmet_steps_are_category_brand_model_size_qty(shop_session):
     assert spec.section == "gear"
     assert spec.title == "Форма"
     assert spec.max_qty == 1
-    assert spec.goalie_stub is None
     assert [step.key for step in spec.steps] == [
         "category",
         "brand",
@@ -72,8 +64,8 @@ async def test_gear_fields_follow_category_position(shop_session):
 
 
 @pytest.mark.asyncio
-async def test_sticks_keep_fixed_attribute_order_and_goalie_stub(shop_session):
-    """Хват → цвет → флекс → загиб, даже если position в базе другой. Лишнее поле не спрашиваем."""
+async def test_sticks_keep_fixed_attribute_order(shop_session):
+    """Хват → загиб → флекс → цвет, даже если position в базе другой. Лишнее поле не спрашиваем."""
     sticks = await shop_session.scalar(select(Category).where(Category.name == "Клюшки"))
     assert sticks is not None
     attributes = await _attributes(shop_session, "Клюшки")
@@ -88,14 +80,11 @@ async def test_sticks_keep_fixed_attribute_order_and_goalie_stub(shop_session):
     assert spec.section == "sticks"
     assert spec.title == "Клюшки"
     assert spec.max_qty == 3
-    assert spec.goalie_stub == GOALIE_STUB
-    assert [step.key for step in spec.steps[:2]] == ["brand", "model"]
-    assert names == ["Хват", "Цвет", "Флекс", "Загиб"]
+    assert [step.key for step in spec.steps[:3]] == ["category", "brand", "model"]
+    assert names == ["Хват", "Загиб", "Флекс", "Цвет"]
     assert spec.steps[-1].key == "qty"
     assert isinstance(spec.steps[-1], QtyStep)
     assert spec.steps[-1].max_qty == 3
-    assert GOALIE_BRANDS == ("Bauer", "CCM")
-    assert goalie_stub_text("Bauer") == "Вратарские клюшки · Bauer.\n\nПока нет."
 
 
 def test_accessories_are_brand_model_and_open_qty():
@@ -105,7 +94,6 @@ def test_accessories_are_brand_model_and_open_qty():
     assert spec.section == "accessories"
     assert spec.title == "Аксессуары"
     assert spec.max_qty is None
-    assert spec.goalie_stub is None
     assert [step.key for step in spec.steps] == ["brand", "model", "qty"]
     qty = spec.steps[-1]
     assert isinstance(qty, QtyStep)

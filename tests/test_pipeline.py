@@ -65,33 +65,36 @@ def _stick(
 
 
 def test_single_grip_is_skipped():
-    """Один хват выбирается сам. Два цвета — останавливаемся на цвете, хват уже в auto."""
+    """Один хват выбирается сам. Два загиба — останавливаемся на загибе, хват уже в auto."""
     items = [
-        _stick(batch_id=1, flex="70", flex_id=30, color=("Белый", 20)),
-        _stick(batch_id=2, flex="70", flex_id=30, color=("Чёрный", 21)),
+        _stick(batch_id=1, flex="70", flex_id=30, curve=("P28", 40)),
+        _stick(batch_id=2, flex="70", flex_id=30, curve=("P92", 41)),
     ]
     selection = Selection(section="sticks")
+    selection.pick("category", 1)
     selection.pick("brand", 4)
     selection.pick("model", 8)
 
     step = Pipeline(_spec()).next_step(items, selection)
 
     assert isinstance(step, AttributeStep)
-    assert step.attr_name == "Цвет"
+    assert step.attr_name == "Загиб"
     assert selection.picked == [(GRIP, 10)]
     assert selection.auto == {f"attr:{GRIP}"}
+    assert selection.category_id == 1
     assert selection.brand_id == 4
     assert selection.model_id == 8
 
 
 def test_back_from_card_returns_to_last_manual_question():
-    """Карточка после авто-загиба и авто-количества. Назад снова спрашивает флекс, хват остаётся."""
+    """Карточка после авто-цвета и авто-количества. Назад снова спрашивает флекс, хват и загиб остаются."""
     items = [
         _stick(batch_id=1, flex="70", flex_id=30, free=1),
         _stick(batch_id=2, flex="85", flex_id=31, free=1),
     ]
     pipeline = Pipeline(_spec())
     selection = Selection(section="sticks")
+    selection.pick("category", 1)
     selection.pick("brand", 4)
     selection.pick("model", 8)
 
@@ -112,22 +115,52 @@ def test_back_from_card_returns_to_last_manual_question():
     assert isinstance(again, AttributeStep)
     assert again.attr_name == "Флекс"
     assert selection.qty == 0
-    assert selection.picked == [(GRIP, 10), (COLOR, 20)]
-    assert selection.auto == {f"attr:{GRIP}", f"attr:{COLOR}"}
+    assert selection.picked == [(GRIP, 10), (CURVE, 40)]
+    assert selection.auto == {f"attr:{GRIP}", f"attr:{CURVE}"}
+    assert selection.category_id == 1
     assert selection.brand_id == 4
     assert selection.model_id == 8
 
 
+def test_single_category_opens_on_brands():
+    """Одна категория выбирается сама. Первый вопрос — фирма, «Назад» возвращает к ней."""
+    items = [
+        _stick(batch_id=1, flex="70", flex_id=30, brand_id=4, brand_name="Bauer"),
+        _stick(batch_id=2, flex="70", flex_id=30, brand_id=5, brand_name="CCM"),
+    ]
+    pipeline = Pipeline(_spec())
+    selection = Selection(section="sticks")
+
+    step = pipeline.next_step(items, selection)
+
+    assert step is not None
+    assert step.key == "brand"
+    assert selection.category_id == 1
+    assert selection.auto == {"category"}
+    assert selection.brand_id is None
+
+    step.apply(selection, 4)
+    pipeline.back(selection)
+    again = pipeline.next_step(items, selection)
+
+    assert again is not None
+    assert again.key == "brand"
+    assert selection.category_id == 1
+    assert selection.auto == {"category"}
+    assert selection.brand_id is None
+
+
 def test_empty_stock_says_nothing_yet():
-    """Пустой остаток не выбирает фирму сам и говорит «Пока нет»."""
+    """Пустой остаток не выбирает категорию сам и говорит «Пока нет»."""
     pipeline = Pipeline(_spec())
     selection = Selection(section="sticks")
 
     step = pipeline.next_step([], selection)
 
     assert step is not None
-    assert step.key == "brand"
+    assert step.key == "category"
     assert step.question(selection, pipeline.filter([], selection)) == "Клюшки.\n\nПока нет."
+    assert selection.category_id is None
     assert selection.brand_id is None
     assert selection.auto == set()
 

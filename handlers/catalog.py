@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
@@ -20,7 +20,7 @@ from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
 from services.catalog.pipeline import Pipeline
 from services.catalog.reservation import ReservationService
-from services.catalog.sections import GOALIE_BRANDS, SectionSpec, goalie_stub_text, section_spec
+from services.catalog.sections import SectionSpec, section_spec
 from services.catalog.selection import Selection
 from services.catalog.steps import AttributeStep, Step
 from services.catalog.stock import StockItem, StockLoader
@@ -33,8 +33,8 @@ _SECTION_BY_BUTTON = {
     BTN_GEAR: "gear",
     BTN_ACCESSORIES: "accessories",
 }
-# Эти шаги не пишут Selection: назад, бронь и вратарская заглушка.
-_SERVICE_STEPS = frozenset({"back", "reserve", "goalie", "noop"})
+# Эти шаги не пишут Selection: назад и бронь.
+_SERVICE_STEPS = frozenset({"back", "reserve"})
 _PRESENTER = CardPresenter()
 _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
@@ -99,13 +99,16 @@ def _from_state(data: dict) -> Selection | None:
 
 
 def _has_progress(selection: Selection) -> bool:
-    return bool(
-        selection.category_id is not None
-        or selection.brand_id is not None
-        or selection.model_id is not None
-        or selection.picked
-        or selection.qty
-    )
+    """Есть ручной шаг. Автовыбор не даёт «Назад» на первом вопросе."""
+    if selection.category_id is not None and "category" not in selection.auto:
+        return True
+    if selection.brand_id is not None and "brand" not in selection.auto:
+        return True
+    if selection.model_id is not None and "model" not in selection.auto:
+        return True
+    if any(f"attr:{attr_id}" not in selection.auto for attr_id, _value_id in selection.picked):
+        return True
+    return bool(selection.qty) and "qty" not in selection.auto
 
 
 def _pending(spec: SectionSpec, items: list[StockItem], selection: Selection) -> Step | None:
@@ -122,47 +125,6 @@ def _pending(spec: SectionSpec, items: list[StockItem], selection: Selection) ->
             continue
         return step
     return None
-
-
-def _markup(
-    step: Step,
-    items: list[StockItem],
-    selection: Selection,
-    spec: SectionSpec,
-) -> InlineKeyboardMarkup:
-    """Кнопки шага. У клюшек под фирмами — вратарская строка, это не бренд каталога."""
-    back = _has_progress(selection)
-    options = step.options(items)
-    if spec.goalie_stub is None or step.key != "brand":
-        return step_keyboard(options, step.key, back=back)
-    rows = [list(row) for row in step_keyboard(options, step.key, back=False).inline_keyboard]
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=spec.goalie_stub,
-                callback_data=CatalogCB(step="noop").pack(),
-            )
-        ]
-    )
-    for index, brand in enumerate(GOALIE_BRANDS):
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=brand,
-                    callback_data=CatalogCB(step="goalie", value=index).pack(),
-                )
-            ]
-        )
-    if back:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="« Назад",
-                    callback_data=CatalogCB(step="back").pack(),
-                )
-            ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _show(
@@ -195,36 +157,6 @@ async def _show_card(
     await _show(target, card.text, card_keyboard(can_reserve), card.photo_file_id)
 
 
-def _next_visible(
-    pipeline: Pipeline,
-    spec: SectionSpec,
-    items: list[StockItem],
-    selection: Selection,
-) -> Step | None:
-    """Следующий вопрос. Один вариант Pipeline выбирает сам.
-
-    Бренд клюшек — исключение: под списком фирм есть вратарская строка,
-    и её не видно, если единственный бренд выберется сам.
-    """
-    if spec.goalie_stub is not None and selection.brand_id is None:
-        for step in spec.steps:
-            if step.key == "brand":
-                return step
-    return pipeline.next_step(items, selection)
-
-
-def _question(
-    step: Step,
-    selection: Selection,
-    items: list[StockItem],
-    spec: SectionSpec,
-) -> str:
-    """Пустые клюшки всё равно спрашивают фирму: ниже кнопки вратарей."""
-    if spec.goalie_stub and step.key == "brand" and not items:
-        return f"{spec.title}. Какая фирма?"
-    return step.question(selection, items)
-
-
 async def _show_next(
     target: Message | CallbackQuery,
     state: FSMContext,
@@ -233,7 +165,7 @@ async def _show_next(
 ) -> None:
     spec = _spec(selection, items)
     pipeline = Pipeline(spec)
-    step = _next_visible(pipeline, spec, items, selection)
+    step = pipeline.next_step(items, selection)
     await state.set_data(selection.to_state())
     if step is None:
         await _show_card(target, items, selection)
@@ -241,8 +173,8 @@ async def _show_next(
     matched = pipeline.filter(items, selection)
     await _show(
         target,
-        _question(step, selection, matched, spec),
-        _markup(step, matched, selection, spec),
+        step.question(selection, matched),
+        step_keyboard(step.options(matched), step.key, back=_has_progress(selection)),
         None,
     )
 
@@ -299,46 +231,13 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
     await _show_next(message, state, selection, items)
 
 
-@router.callback_query(CatalogCB.filter(F.step == "noop"))
-async def ignore_goalie_title(callback: CallbackQuery) -> None:
-    await callback.answer()
-
-
-@router.callback_query(CatalogCB.filter(F.step == "goalie"))
-async def show_goalie(
-    callback: CallbackQuery,
-    callback_data: CatalogCB,
-    state: FSMContext,
-    session: AsyncSession,
-) -> None:
-    """Вратарские фирмы — заглушка. В выбор каталога они не записываются."""
-    data = await state.get_data()
-    selection = _from_state(data)
-    if selection is None or callback_data.value not in range(len(GOALIE_BRANDS)):
-        await callback.answer(_RESTART, show_alert=True)
-        return
-    items = await StockLoader().load(session, selection.section)
-    if _spec(selection, items).goalie_stub is None:
-        await callback.answer(_GONE, show_alert=True)
-        return
-    brand = GOALIE_BRANDS[callback_data.value]
-    saved = selection.to_state()
-    saved["goalie"] = brand
-    await state.set_data(saved)
-    await _show(callback, goalie_stub_text(brand), step_keyboard([], "goalie", back=True), None)
-
-
 @router.callback_query(CatalogCB.filter(F.step == "back"))
 async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    data = await state.get_data()
-    selection = _from_state(data)
+    selection = _from_state(await state.get_data())
     if selection is None:
         await callback.answer(_RESTART, show_alert=True)
         return
     items = await StockLoader().load(session, selection.section)
-    if data.get("goalie"):
-        await _show_next(callback, state, selection, items)
-        return
     Pipeline(_spec(selection, items)).back(selection)
     await _show_next(callback, state, selection, items)
 
@@ -351,7 +250,7 @@ async def reserve(
 ) -> None:
     data = await state.get_data()
     selection = _from_state(data)
-    if selection is None or data.get("goalie") or selection.qty <= 0:
+    if selection is None or selection.qty <= 0:
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
         return
     items = await StockLoader().load(session, selection.section)
