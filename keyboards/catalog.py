@@ -40,6 +40,30 @@ def card_keyboard(can_reserve: bool = True) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def order_keyboard() -> InlineKeyboardMarkup:
+    """«Оформить заявку» — шаг checkout, «Назад» — шаг back."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Оформить заявку",
+        callback_data=CatalogCB(step="checkout").pack(),
+    )
+    builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def confirm_keyboard() -> InlineKeyboardMarkup:
+    """«Подтвердить» — шаг confirm, «Назад» — шаг back."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Подтвердить",
+        callback_data=CatalogCB(step="confirm").pack(),
+    )
+    builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def seller_keyboard(text: str) -> InlineKeyboardMarkup | None:
     """Кнопка в чат продавца с уже подставленным текстом брони.
 
