@@ -70,6 +70,38 @@ def _migrate_shop_schema(sync_conn) -> None:
             "WHERE o.stick_id = used_order_notices.stick_id AND o.status = 'waiting')"
         )
     )
+    reservation_columns = {column["name"] for column in inspect(sync_conn).get_columns("reservations")}
+    if "order_no" not in reservation_columns:
+        sync_conn.execute(text("ALTER TABLE reservations ADD COLUMN order_no INTEGER"))
+    if "closed_by" not in reservation_columns:
+        sync_conn.execute(text("ALTER TABLE reservations ADD COLUMN closed_by BIGINT"))
+    notice_columns = {
+        column["name"] for column in inspect(sync_conn).get_columns("reservation_notices")
+    }
+    if "body" not in notice_columns:
+        sync_conn.execute(text("ALTER TABLE reservation_notices ADD COLUMN body VARCHAR(1024)"))
+    if "kind" not in notice_columns:
+        sync_conn.execute(text("ALTER TABLE reservation_notices ADD COLUMN kind VARCHAR(16)"))
+    sync_conn.execute(
+        text(
+            "UPDATE reservations SET order_no = CASE "
+            "WHEN admin_message_id IS NOT NULL THEN ("
+            "SELECT MIN(r2.id) FROM reservations AS r2 "
+            "WHERE r2.customer_id = reservations.customer_id "
+            "AND r2.admin_chat_id IS reservations.admin_chat_id "
+            "AND r2.admin_message_id = reservations.admin_message_id) "
+            "ELSE id END "
+            "WHERE order_no IS NULL"
+        )
+    )
+    sync_conn.execute(
+        text(
+            "UPDATE category_attributes SET position = CASE name "
+            "WHEN 'Хват' THEN 0 WHEN 'Загиб' THEN 1 WHEN 'Флекс' THEN 2 WHEN 'Цвет' THEN 3 END "
+            "WHERE name IN ('Хват', 'Загиб', 'Флекс', 'Цвет') "
+            "AND category_id IN (SELECT id FROM categories WHERE section = 'sticks')"
+        )
+    )
 
 
 async def init_shop_db() -> None:

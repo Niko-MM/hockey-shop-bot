@@ -130,6 +130,18 @@ class ProductModel(ShopBase):
     variants: Mapped[list["Variant"]] = relationship(back_populates="model")
 
 
+class ModelColorPhoto(ShopBase):
+    """Фото одного цвета модели. Пара модель + значение уникальна."""
+
+    __tablename__ = "model_color_photos"
+    __table_args__ = (UniqueConstraint("model_id", "value_id", name="uq_model_color_photo"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
+    value_id: Mapped[int] = mapped_column(ForeignKey("attribute_values.id"), nullable=False)
+    file_id: Mapped[str] = mapped_column(String(512), nullable=False)
+
+
 class Variant(ShopBase):
     """Одна покупаемая комбинация: клюшка 70 / загиб 28 / красный. signature не даёт создать её дважды."""
 
@@ -239,6 +251,8 @@ class ShopReservation(ShopBase):
     status: Mapped[ReservationStatus] = mapped_column(String(20), nullable=False)
     admin_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     admin_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    order_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    closed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -317,6 +331,8 @@ class ReservationNotice(ShopBase):
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     message_id: Mapped[int] = mapped_column(Integer, nullable=False)
     with_buttons: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    body: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     reservation: Mapped[ShopReservation] = relationship(back_populates="notices")
 
