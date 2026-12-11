@@ -1,4 +1,3 @@
-import html
 import random
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -11,7 +10,6 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from config import settings
 from db.shop_engine import shop_session_maker
 from db.shop_models import (
     Customer,
@@ -49,6 +47,7 @@ from keyboards.menu import (
     repaired_kind_menu,
 )
 from keyboards.service import service_menu
+from services.checkout import CheckoutText
 from services.notify import StaffNotifier
 from states.used import UsedStickForm, UsedWriteoff
 from utils.access import IsStaff, Role, RoleResolver
@@ -473,45 +472,19 @@ def _used_order_text(stick: UsedStick, buyer: str, nick: str) -> str:
     return "\n".join(lines)
 
 
-def _admin_contact() -> str:
-    nick = settings.seller_chat.strip().lstrip("@")
-    return f"@{nick}" if nick else "админу"
+def _client_lines(stick: UsedStick) -> list[str]:
+    grip = GRIP_LABELS.get(stick.grip, stick.grip)
+    lines = [f"Клюшка {stick_code(stick.id)}", f"Хват: {grip}"]
+    description = stick.description.strip()
+    if description:
+        lines.append(description)
+    return lines
 
 
-def _client_caption(stick: UsedStick) -> str:
-    grip = html.escape(GRIP_LABELS.get(stick.grip, stick.grip))
-    contact = html.escape(_admin_contact())
-    instruction = "\n".join(
-        [
-            "👇 <b>Как оформить заказ:</b>",
-            "1. Скопируйте шаблон из следующего сообщения.",
-            f"2. Заполните свои данные и отправьте менеджеру: {contact}",
-        ]
-    )
-    head = [f"Клюшка {stick_code(stick.id)}", f"Хват: {grip}"]
-    description = html.escape(stick.description.strip())
-    room = 1024 - len(instruction) - 2
-    body = "\n".join(head)
-    if description and room > len(body) + 2:
-        body = f"{body}\n\n{description[: room - len(body) - 2].rstrip()}"
-    return f"{body}\n\n{instruction}"
-
-
-def _client_template(stick: UsedStick) -> str:
-    text = "\n".join(
-        [
-            f"Заказ: Клюшка #{stick_code(stick.id)}",
-            "Способ доставки (СДЭК / Почта России):",
-            "Адрес отделения:",
-            "ФИО получателя:",
-            "Телефон:",
-        ]
-    )
-    return f"<pre>{html.escape(text)}</pre>"
-
-
-async def _send_client_card(message: Message, stick: UsedStick, reply_markup=None) -> bool:
-    caption = _client_caption(stick)
+async def _send_client_card(
+    message: Message, stick: UsedStick, order_id: int, reply_markup=None
+) -> bool:
+    caption = CheckoutText.accepted_caption(_client_lines(stick), order_id)
     photos = stick.photos[:10]
     if not photos:
         await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
@@ -707,8 +680,11 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
         session.expunge(stick)
     await _notify_used_admins(message.bot, stick_id, order_id, order, file_ids)
     await _delete_deck(message.bot, message.chat.id, data)
-    placed = await _send_client_card(message, stick, reply_markup=buyer_menu())
-    await message.answer(_client_template(stick), parse_mode="HTML")
+    placed = await _send_client_card(message, stick, order_id, reply_markup=buyer_menu())
+    await message.answer(
+        CheckoutText.template(f"Клюшка #{stick_code(stick.id)}"),
+        parse_mode="HTML",
+    )
     await state.set_data({})
     if not placed:
         await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
