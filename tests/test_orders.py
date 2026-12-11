@@ -10,6 +10,7 @@ from db.shop_models import (
     Category,
     CategoryAttribute,
     Customer,
+    ModelColorPhoto,
     ProductModel,
     ReservationNotice,
     ReservationStatus,
@@ -19,6 +20,7 @@ from db.shop_models import (
     UsedOrder,
     UsedOrderNotice,
     UsedOrderStatus,
+    UsedPhoto,
     UsedStick,
     UsedStickStatus,
     Variant,
@@ -345,3 +347,155 @@ async def test_waiting_merges_shop_and_used_oldest_first(shop_session):
     assert views[1].customer_label == "Иван (@ivan)"
     assert views[1].title == "Bauer · Hyperlite · Флекс: 70"
     assert views[1].amount == Decimal("20000.00")
+    assert views[0].photo_file_id is None
+    assert views[0].key == waiting_used.id
+    assert views[0].quantity == 1
+    assert views[1].lines == ("Флекс: 70",)
+    assert views[1].quantity == 2
+    assert views[1].key == waiting_shop.id
+    assert views[1].customer_username == "ivan"
+
+
+async def test_shop_order_sums_two_batches(shop_session):
+    city, _category, model, customer = await _catalog(shop_session)
+    first_batch = await _batch(shop_session, city, model, remaining=5, signature="a")
+    second_batch = await _batch(shop_session, city, model, remaining=4, signature="b")
+    other_batch = await _batch(shop_session, city, model, remaining=3, signature="c")
+    first = _reserve(first_batch, customer, 2, 100)
+    second = _reserve(second_batch, customer, 1, 100)
+    other = _reserve(other_batch, customer, 1, 200)
+    shop_session.add_all([first, second, other])
+    await shop_session.flush()
+    first.order_no = second.order_no = first.id
+    other.order_no = other.id
+    await shop_session.flush()
+
+    views = [
+        view
+        for view in await OrdersRepository(shop_session).waiting()
+        if view.kind == "shop"
+    ]
+
+    assert len(views) == 2
+    grouped = next(view for view in views if view.key == first.id)
+    assert grouped.order_id == first.id
+    assert grouped.quantity == 3
+    assert grouped.amount == Decimal("30000.00")
+    alone = next(view for view in views if view.key == other.id)
+    assert alone.quantity == 1
+    assert alone.amount == Decimal("10000.00")
+
+
+async def test_shop_photo_prefers_color_file(shop_session):
+    city, category, model, customer = await _catalog(shop_session)
+    model.photo_file_id = "model-file"
+    grip = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Хват",
+        )
+    )
+    color = await shop_session.scalar(
+        select(CategoryAttribute).where(
+            CategoryAttribute.category_id == category.id,
+            CategoryAttribute.name == "Цвет",
+        )
+    )
+    assert grip is not None and color is not None
+    color_value = AttributeValue(attribute_id=color.id, value="белый")
+    grip_value = AttributeValue(attribute_id=grip.id, value="левый")
+    shop_session.add_all([color_value, grip_value])
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=2, signature="color")
+    shop_session.add_all(
+        [
+            VariantValue(
+                variant_id=batch.variant_id,
+                attribute_id=color.id,
+                value_id=color_value.id,
+            ),
+            VariantValue(
+                variant_id=batch.variant_id,
+                attribute_id=grip.id,
+                value_id=grip_value.id,
+            ),
+            ModelColorPhoto(model_id=model.id, value_id=color_value.id, file_id="color-file"),
+        ]
+    )
+    reservation = _reserve(batch, customer, 1, 10)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.photo_file_id == "color-file"
+    assert view.lines == ("Хват: левый", "Цвет: белый")
+    assert view.key == reservation.id
+
+
+async def test_shop_photo_falls_back_to_model(shop_session):
+    city, _category, model, customer = await _catalog(shop_session)
+    model.photo_file_id = "model-file"
+    batch = await _batch(shop_session, city, model, remaining=2, signature="plain")
+    reservation = _reserve(batch, customer, 1, 11)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.photo_file_id == "model-file"
+    assert view.lines == ()
+
+
+async def test_used_without_photo_is_none(shop_session):
+    stick = UsedStick(
+        kind="goalie",
+        grip="right",
+        price=Decimal("1800.00"),
+        description="CCM",
+        status=UsedStickStatus.RESERVED,
+    )
+    shop_session.add(stick)
+    await shop_session.flush()
+    order = UsedOrder(stick_id=stick.id, customer_id=None, status=UsedOrderStatus.WAITING)
+    shop_session.add(order)
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.kind == "used"
+    assert view.key == order.id
+    assert view.photo_file_id is None
+    assert view.lines == ()
+    assert view.quantity == 1
+    assert view.customer_username is None
+
+
+async def test_used_photo_is_first_by_position(shop_session):
+    stick = UsedStick(
+        kind="player",
+        grip="left",
+        price=Decimal("2100.00"),
+        description="Bauer",
+        status=UsedStickStatus.RESERVED,
+    )
+    shop_session.add(stick)
+    await shop_session.flush()
+    shop_session.add_all(
+        [
+            UsedPhoto(stick_id=stick.id, file_id="later", position=2),
+            UsedPhoto(stick_id=stick.id, file_id="first", position=0),
+            UsedPhoto(stick_id=stick.id, file_id="middle", position=1),
+        ]
+    )
+    order = UsedOrder(stick_id=stick.id, customer_id=None, status=UsedOrderStatus.WAITING)
+    shop_session.add(order)
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.photo_file_id == "first"

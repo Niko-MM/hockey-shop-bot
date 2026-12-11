@@ -15,6 +15,7 @@ from db.shop_models import (
     Brand,
     CategoryAttribute,
     Customer,
+    ModelColorPhoto,
     ProductModel,
     ReservationNotice,
     ReservationStatus,
@@ -23,6 +24,7 @@ from db.shop_models import (
     UsedOrder,
     UsedOrderNotice,
     UsedOrderStatus,
+    UsedPhoto,
     UsedStick,
     UsedStickStatus,
     Variant,
@@ -39,9 +41,14 @@ class OrderView:
 
     kind: Literal["shop", "used"]
     order_id: int
+    key: int
     customer_label: str
+    customer_username: str | None
     title: str
+    lines: tuple[str, ...]
+    quantity: int
     amount: Decimal
+    photo_file_id: str | None
     created_at: datetime
 
 
@@ -76,13 +83,26 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _customer_username(customer: Customer | None) -> str | None:
+    if customer is None:
+        return None
+    username = (customer.username or "").lstrip("@").strip()
+    return username or None
+
+
 def _customer_label(customer: Customer | None) -> str:
     if customer is None:
         return "неизвестен"
-    username = (customer.username or "").lstrip("@").strip()
+    username = _customer_username(customer)
     if not username:
         return customer.name
     return f"{customer.name} (@{username})"
+
+
+def _order_key(reservation: ShopReservation) -> int:
+    if reservation.order_no is not None:
+        return reservation.order_no
+    return reservation.id
 
 
 def _used_title(stick: UsedStick) -> str:
@@ -198,7 +218,15 @@ class OrdersRepository:
     async def _shop_waiting(self) -> list[OrderView]:
         rows = (
             await self._session.execute(
-                select(ShopReservation, Customer, Brand.name, ProductModel.name, Variant.id)
+                select(
+                    ShopReservation,
+                    Customer,
+                    Brand.name,
+                    ProductModel.name,
+                    ProductModel.id,
+                    ProductModel.photo_file_id,
+                    Variant.id,
+                )
                 .join(Customer, Customer.id == ShopReservation.customer_id)
                 .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)
                 .join(Variant, Variant.id == ShopBatch.variant_id)
@@ -207,17 +235,43 @@ class OrdersRepository:
                 .where(ShopReservation.status == ReservationStatus.WAITING)
             )
         ).all()
-        lines = await self._attribute_lines({variant_id for _, _, _, _, variant_id in rows})
+        variant_ids = {variant_id for *_, variant_id in rows}
+        lines = await self._attribute_lines(variant_ids)
+        color_values = await self._color_value_ids(variant_ids)
+        color_photos = await self._color_photos(
+            {
+                (model_id, color_values[variant_id])
+                for _, _, _, _, model_id, _, variant_id in rows
+                if variant_id in color_values
+            }
+        )
+        grouped: dict[int, list] = {}
+        for row in rows:
+            grouped.setdefault(_order_key(row[0]), []).append(row)
+
         views: list[OrderView] = []
-        for reservation, customer, brand, model, variant_id in rows:
+        for key, group in grouped.items():
+            group.sort(key=lambda item: item[0].id)
+            reservation, customer, brand, model, model_id, model_photo, variant_id = group[0]
+            attr_lines = tuple(lines.get(variant_id, []))
+            value_id = color_values.get(variant_id)
+            photo = color_photos.get((model_id, value_id)) if value_id is not None else None
             views.append(
                 OrderView(
                     kind="shop",
                     order_id=reservation.id,
+                    key=key,
                     customer_label=_customer_label(customer),
-                    title=" · ".join([f"{brand} · {model}", *lines.get(variant_id, [])]),
-                    amount=Decimal(reservation.unit_price) * reservation.quantity,
-                    created_at=_utc(reservation.created_at),
+                    customer_username=_customer_username(customer),
+                    title=" · ".join([f"{brand} · {model}", *attr_lines]),
+                    lines=attr_lines,
+                    quantity=sum(item[0].quantity for item in group),
+                    amount=sum(
+                        (Decimal(item[0].unit_price) * item[0].quantity for item in group),
+                        Decimal(0),
+                    ),
+                    photo_file_id=photo or model_photo,
+                    created_at=min(_utc(item[0].created_at) for item in group),
                 )
             )
         return views
@@ -231,13 +285,19 @@ class OrdersRepository:
                 .where(UsedOrder.status == UsedOrderStatus.WAITING)
             )
         ).all()
+        photos = await self._first_stick_photos({stick.id for _, stick, _ in rows})
         return [
             OrderView(
                 kind="used",
                 order_id=order.id,
+                key=order.id,
                 customer_label=_customer_label(customer),
+                customer_username=_customer_username(customer),
                 title=_used_title(stick),
+                lines=(),
+                quantity=1,
                 amount=Decimal(stick.price),
+                photo_file_id=photos.get(stick.id),
                 created_at=_utc(order.created_at),
             )
             for order, stick, customer in rows
@@ -259,3 +319,51 @@ class OrdersRepository:
         for variant_id, name, value in rows:
             grouped.setdefault(variant_id, []).append(f"{name}: {value}")
         return grouped
+
+    async def _color_value_ids(self, variant_ids: set[int]) -> dict[int, int]:
+        if not variant_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(VariantValue.variant_id, VariantValue.value_id)
+                .join(CategoryAttribute, CategoryAttribute.id == VariantValue.attribute_id)
+                .where(
+                    VariantValue.variant_id.in_(variant_ids),
+                    CategoryAttribute.name == "Цвет",
+                )
+            )
+        ).all()
+        return {variant_id: value_id for variant_id, value_id in rows}
+
+    async def _color_photos(self, pairs: set[tuple[int, int]]) -> dict[tuple[int, int], str]:
+        if not pairs:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(ModelColorPhoto.model_id, ModelColorPhoto.value_id, ModelColorPhoto.file_id)
+                .where(
+                    ModelColorPhoto.model_id.in_({model_id for model_id, _ in pairs}),
+                    ModelColorPhoto.value_id.in_({value_id for _, value_id in pairs}),
+                )
+            )
+        ).all()
+        return {
+            (model_id, value_id): file_id
+            for model_id, value_id, file_id in rows
+            if (model_id, value_id) in pairs
+        }
+
+    async def _first_stick_photos(self, stick_ids: set[int]) -> dict[int, str]:
+        if not stick_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(UsedPhoto.stick_id, UsedPhoto.file_id)
+                .where(UsedPhoto.stick_id.in_(stick_ids))
+                .order_by(UsedPhoto.position, UsedPhoto.id)
+            )
+        ).all()
+        photos: dict[int, str] = {}
+        for stick_id, file_id in rows:
+            photos.setdefault(stick_id, file_id)
+        return photos
