@@ -10,11 +10,12 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.shop_models import ReservationStatus, ShopReservation
+from db.shop_models import ReservationNotice, ReservationStatus, ShopReservation
 from keyboards.callbacks import ShopCB
 from keyboards.menu import BTN_ORDERS
 from keyboards.shop import reservation_admin_keyboard
 from repositories.orders import OrderView, OrdersRepository
+from services.order_code import order_code
 from services.order_notices import NoticeUpdater, closed_stamp
 from utils.access import IsStaff
 from utils.money import format_money
@@ -26,6 +27,8 @@ router.callback_query.filter(_is_staff)
 
 _ORDERS_LIMIT = 50
 _BUTTON_LIMIT = 64
+# reservation_notices.body — String(1024), как подпись карточки у админа.
+_NOTICE_BODY_LIMIT = 1024
 
 
 def _age(created_at: datetime) -> str:
@@ -40,16 +43,18 @@ def _age(created_at: datetime) -> str:
 
 
 def _button_text(view: OrderView) -> str:
-    kind = "Б/у" if view.kind == "used" else "Каталог"
-    suffix = f" · {_age(view.created_at)}"
-    head = " ".join(f"{kind} · {view.title}".split())
-    label = f"{head}{suffix}"
+    """«#0014 · Bauer · Vapor · L · 3 ч». Режется только название."""
+    code = order_code(view.key)
+    age = _age(view.created_at)
+    prefix = f"{code} · "
+    suffix = f" · {age}"
+    label = f"{prefix}{view.title}{suffix}"
     if len(label) <= _BUTTON_LIMIT:
         return label
-    room = _BUTTON_LIMIT - len(suffix) - 1
+    room = _BUTTON_LIMIT - len(prefix) - len(suffix) - 1
     if room < 1:
-        return label[:_BUTTON_LIMIT]
-    return f"{head[:room].rstrip()}…{suffix}"
+        return f"{code} · {age}"
+    return f"{prefix}{view.title[:room].rstrip()}…{suffix}"
 
 
 def _open_callback(view: OrderView) -> str:
@@ -73,9 +78,18 @@ async def _orders_screen(session: AsyncSession) -> tuple[str, InlineKeyboardMark
     return text, builder.as_markup()
 
 
+def _order_number(reservation: ShopReservation, view: OrderView | None) -> int:
+    if view is not None:
+        return view.key
+    if reservation.order_no is not None:
+        return reservation.order_no
+    return reservation.id
+
+
 def _card_text(reservation: ShopReservation, view: OrderView | None) -> str:
     created_at = view.created_at if view is not None else reservation.created_at
-    lines = [f"Бронь каталога · ждёт {_age(created_at)}", ""]
+    code = order_code(_order_number(reservation, view))
+    lines = [f"{code} · ждёт {_age(created_at)}", ""]
     if view is not None:
         lines.extend([f"Покупатель: {view.customer_label}", "", view.title, ""])
         amount = view.amount
@@ -86,17 +100,39 @@ def _card_text(reservation: ShopReservation, view: OrderView | None) -> str:
     return "\n".join(lines)
 
 
+def _remember_card(
+    session: AsyncSession,
+    reservation_id: int,
+    message: Message,
+    body: str,
+) -> None:
+    """Это сообщение закроет NoticeUpdater: отметка в тексте и без кнопок."""
+    if message.chat is None:
+        return
+    session.add(
+        ReservationNotice(
+            reservation_id=reservation_id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            with_buttons=True,
+            body=body[:_NOTICE_BODY_LIMIT],
+            kind="text",
+        )
+    )
+
+
 async def _show_text(
     message: Message,
     text: str,
     markup: InlineKeyboardMarkup | None,
-) -> None:
+) -> Message:
     try:
-        await message.edit_text(text, reply_markup=markup)
+        edited = await message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
         if "message is not modified" in str(exc).lower():
-            return
-        await message.answer(text, reply_markup=markup)
+            return message
+        return await message.answer(text, reply_markup=markup)
+    return edited if isinstance(edited, Message) else message
 
 
 @router.message(F.text == BTN_ORDERS)
@@ -104,6 +140,19 @@ async def open_orders(message: Message, state: FSMContext, session: AsyncSession
     await state.clear()
     text, markup = await _orders_screen(session)
     await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(ShopCB.filter(F.action == "orders"))
+async def show_orders(callback: CallbackQuery, session: AsyncSession) -> None:
+    """«« Заявки» с карточки: тот же список в этом сообщении."""
+    text, markup = await _orders_screen(session)
+    await callback.answer()
+    message = callback.message
+    if isinstance(message, Message):
+        await _show_text(message, text, markup)
+        return
+    if callback.from_user is not None:
+        await callback.bot.send_message(callback.from_user.id, text, reply_markup=markup)
 
 
 @router.callback_query(ShopCB.filter(F.action == "rsv_open"))
@@ -127,12 +176,19 @@ async def open_reservation(
     )
     await callback.answer()
     card = _card_text(reservation, view)
-    markup = reservation_admin_keyboard(reservation.id)
+    markup = reservation_admin_keyboard(reservation.id, back=True)
     if isinstance(message, Message):
-        await _show_text(message, card, markup)
+        shown = await _show_text(message, card, markup)
+    elif callback.from_user is not None:
+        shown = await callback.bot.send_message(
+            callback.from_user.id,
+            card,
+            reply_markup=markup,
+        )
+    else:
         return
-    if callback.from_user is not None:
-        await callback.bot.send_message(callback.from_user.id, card, reply_markup=markup)
+    _remember_card(session, reservation.id, shown, card)
+    await session.commit()
 
 
 @router.callback_query(ShopCB.filter(F.action.in_({"sale", "cancel"})))
