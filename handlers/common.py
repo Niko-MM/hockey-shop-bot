@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config import settings
 from keyboards.menu import SWITCH_TEXT, menu_for
 from repositories.admins import AdminRepository
+from repositories.stats import touch_user
 from utils.access import Role, RoleResolver
 
 router = Router()
@@ -27,6 +28,8 @@ async def _role(message: Message, session: AsyncSession) -> Role:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, session: AsyncSession) -> None:
+    if message.from_user is not None:
+        await touch_user(session, message.from_user)
     role = await _role(message, session)
     if role is Role.OWNER:
         await AdminRepository(session).bootstrap(settings.admin_ids)
