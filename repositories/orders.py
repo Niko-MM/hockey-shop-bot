@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
@@ -21,8 +21,10 @@ from db.shop_models import (
     ShopBatch,
     ShopReservation,
     UsedOrder,
+    UsedOrderNotice,
     UsedOrderStatus,
     UsedStick,
+    UsedStickStatus,
     Variant,
     VariantValue,
 )
@@ -53,6 +55,19 @@ class ReservationClose:
 
     already_closed: bool
     notices: list[ReservationNotice]
+    closed_at: datetime | None
+
+
+@dataclass(frozen=True)
+class UsedClose:
+    """Итог закрытия заявки б/у.
+
+    already_closed — заявка уже не waiting, notices пуст.
+    """
+
+    already_closed: bool
+    notices: list[UsedOrderNotice]
+    closed_at: datetime | None
 
 
 def _utc(value: datetime) -> datetime:
@@ -77,7 +92,7 @@ def _used_title(stick: UsedStick) -> str:
 
 
 class OrdersRepository:
-    """Чтение заявок и закрытие каталожной брони. Сессию не коммитит."""
+    """Чтение заявок и закрытие. Сессию не коммитит."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -94,31 +109,43 @@ class OrdersRepository:
         sold: bool,
         closed_by: int,
     ) -> ReservationClose:
-        """Закрывает бронь и все waiting с тем же admin_message_id.
+        """Закрывает waiting-брони заказа с тем же order_no.
 
-        sold списывает quantity с remaining_quantity партии.
-        Повторный вызов возвращает already_closed и остаток не трогает.
-        closed_by — telegram id админа. В reservations такой колонки нет,
-        поэтому номер в строку брони не пишется.
+        sold списывает quantity выражением remaining_quantity - quantity.
+        Пустой UPDATE — already_closed, остаток не меняется.
         """
         reservation = await self._session.get(ShopReservation, reservation_id)
-        if reservation is None or reservation.status != ReservationStatus.WAITING:
-            return ReservationClose(already_closed=True, notices=[])
+        if reservation is None or reservation.order_no is None:
+            return ReservationClose(already_closed=True, notices=[], closed_at=None)
 
         now = datetime.now(timezone.utc)
-        for item in await self._reservation_group(reservation):
-            if item.status != ReservationStatus.WAITING:
-                continue
-            if sold:
-                batch = await self._session.get(ShopBatch, item.batch_id)
-                if batch is not None:
-                    batch.remaining_quantity = max(0, batch.remaining_quantity - item.quantity)
-                item.status = ReservationStatus.SOLD
-            else:
-                item.status = ReservationStatus.CANCELLED
-            item.closed_at = now
+        status = ReservationStatus.SOLD if sold else ReservationStatus.CANCELLED
+        updated = await self._session.execute(
+            update(ShopReservation)
+            .where(
+                ShopReservation.order_no == reservation.order_no,
+                ShopReservation.status == ReservationStatus.WAITING,
+            )
+            .values(status=status, closed_at=now, closed_by=closed_by)
+            .returning(ShopReservation.batch_id, ShopReservation.quantity)
+        )
+        rows = updated.all()
+        if not rows:
+            return ReservationClose(already_closed=True, notices=[], closed_at=None)
 
-        await self._session.flush()
+        if sold:
+            for batch_id, quantity in rows:
+                await self._session.execute(
+                    update(ShopBatch)
+                    .where(ShopBatch.id == batch_id)
+                    .values(
+                        remaining_quantity=func.max(
+                            0,
+                            ShopBatch.remaining_quantity - quantity,
+                        )
+                    )
+                )
+
         notices = list(
             await self._session.scalars(
                 select(ReservationNotice)
@@ -126,23 +153,47 @@ class OrdersRepository:
                 .order_by(ReservationNotice.id)
             )
         )
-        return ReservationClose(already_closed=False, notices=notices)
+        return ReservationClose(already_closed=False, notices=notices, closed_at=now)
 
-    async def _reservation_group(self, reservation: ShopReservation) -> list[ShopReservation]:
-        """Одна карточка админа закрывает все брони, которые на неё ссылаются."""
-        if reservation.admin_message_id is None:
-            return [reservation]
-        group = list(
+    async def close_used(self, order_id: int, sold: bool, closed_by: int) -> UsedClose:
+        """Закрывает заявку б/у, только пока она waiting и клюшка reserved."""
+        order = await self._session.get(UsedOrder, order_id)
+        if order is None:
+            return UsedClose(already_closed=True, notices=[], closed_at=None)
+
+        stick_status = UsedStickStatus.SOLD if sold else UsedStickStatus.AVAILABLE
+        swapped = await self._session.execute(
+            update(UsedStick)
+            .where(
+                UsedStick.id == order.stick_id,
+                UsedStick.status == UsedStickStatus.RESERVED,
+            )
+            .values(status=stick_status)
+        )
+        if swapped.rowcount != 1:
+            return UsedClose(already_closed=True, notices=[], closed_at=None)
+
+        now = datetime.now(timezone.utc)
+        order_status = UsedOrderStatus.SOLD if sold else UsedOrderStatus.CANCELLED
+        closed = await self._session.execute(
+            update(UsedOrder)
+            .where(
+                UsedOrder.id == order_id,
+                UsedOrder.status == UsedOrderStatus.WAITING,
+            )
+            .values(status=order_status, closed_at=now, closed_by=closed_by)
+        )
+        if closed.rowcount != 1:
+            return UsedClose(already_closed=True, notices=[], closed_at=None)
+
+        notices = list(
             await self._session.scalars(
-                select(ShopReservation).where(
-                    ShopReservation.admin_message_id == reservation.admin_message_id,
-                    ShopReservation.status == ReservationStatus.WAITING,
-                )
+                select(UsedOrderNotice)
+                .where(UsedOrderNotice.order_id == order_id)
+                .order_by(UsedOrderNotice.id)
             )
         )
-        if reservation not in group:
-            group.append(reservation)
-        return group
+        return UsedClose(already_closed=False, notices=notices, closed_at=now)
 
     async def _shop_waiting(self) -> list[OrderView]:
         rows = (

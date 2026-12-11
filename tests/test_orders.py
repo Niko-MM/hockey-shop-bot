@@ -17,6 +17,7 @@ from db.shop_models import (
     ShopCity,
     ShopReservation,
     UsedOrder,
+    UsedOrderNotice,
     UsedOrderStatus,
     UsedStick,
     UsedStickStatus,
@@ -108,6 +109,8 @@ async def test_sale_decreases_batch_remaining(shop_session):
     other = _reserve(other_batch, customer, 1, 200)
     shop_session.add_all([first, second, other])
     await shop_session.flush()
+    first.order_no = second.order_no = first.id
+    other.order_no = other.id
     shop_session.add_all(
         [
             ReservationNotice(
@@ -133,6 +136,7 @@ async def test_sale_decreases_batch_remaining(shop_session):
     )
 
     assert result.already_closed is False
+    assert result.closed_at is not None
     assert [notice.message_id for notice in result.notices] == [11, 22]
     assert await _remaining(shop_session, first_batch.id) == 3
     assert await _remaining(shop_session, second_batch.id) == 3
@@ -150,6 +154,8 @@ async def test_cancel_does_not_change_remaining(shop_session):
     other = _reserve(other_batch, customer, 1, None)
     shop_session.add_all([reservation, other])
     await shop_session.flush()
+    reservation.order_no = reservation.id
+    other.order_no = other.id
     shop_session.add(
         ReservationNotice(
             reservation_id=reservation.id,
@@ -167,6 +173,7 @@ async def test_cancel_does_not_change_remaining(shop_session):
     )
 
     assert result.already_closed is False
+    assert result.closed_at is not None
     assert [notice.message_id for notice in result.notices] == [31]
     assert await _remaining(shop_session, batch.id) == 8
     assert await _remaining(shop_session, other_batch.id) == 6
@@ -180,16 +187,95 @@ async def test_close_again_reports_already_closed(shop_session):
     reservation = _reserve(batch, customer, 2, 100)
     shop_session.add(reservation)
     await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
     repo = OrdersRepository(shop_session)
 
     first = await repo.close_reservation(reservation.id, sold=True, closed_by=7)
-    again = await repo.close_reservation(reservation.id, sold=True, closed_by=7)
+    again = await repo.close_reservation(reservation.id, sold=False, closed_by=9)
 
     assert first.already_closed is False
+    assert first.closed_at is not None
     assert again.already_closed is True
+    assert again.closed_at is None
     assert again.notices == []
     assert await _remaining(shop_session, batch.id) == 3
     assert await _status(shop_session, reservation.id) == ReservationStatus.SOLD
+
+
+async def test_same_message_other_order_is_untouched(shop_session):
+    city, _category, model, customer = await _catalog(shop_session)
+    batch = await _batch(shop_session, city, model, remaining=5, signature="a")
+    other_batch = await _batch(shop_session, city, model, remaining=4, signature="b")
+    mine = _reserve(batch, customer, 2, 100)
+    foreign = _reserve(other_batch, customer, 1, 100)
+    shop_session.add_all([mine, foreign])
+    await shop_session.flush()
+    mine.order_no = mine.id
+    foreign.order_no = foreign.id
+    await shop_session.flush()
+
+    result = await OrdersRepository(shop_session).close_reservation(
+        mine.id,
+        sold=True,
+        closed_by=7,
+    )
+
+    assert result.already_closed is False
+    assert await _status(shop_session, mine.id) == ReservationStatus.SOLD
+    assert await _status(shop_session, foreign.id) == ReservationStatus.WAITING
+    assert await _remaining(shop_session, batch.id) == 3
+    assert await _remaining(shop_session, other_batch.id) == 4
+
+
+async def test_close_used_twice_reports_already_closed(shop_session):
+    stick = UsedStick(
+        kind="player",
+        grip="left",
+        price=Decimal("2500.00"),
+        description="Bauer",
+        status=UsedStickStatus.RESERVED,
+    )
+    shop_session.add(stick)
+    await shop_session.flush()
+    order = UsedOrder(
+        stick_id=stick.id,
+        customer_id=None,
+        status=UsedOrderStatus.WAITING,
+    )
+    shop_session.add(order)
+    await shop_session.flush()
+    shop_session.add(
+        UsedOrderNotice(
+            stick_id=stick.id,
+            order_id=order.id,
+            chat_id=1,
+            message_id=41,
+            kind="text",
+            body="заявка",
+        )
+    )
+    await shop_session.flush()
+    repo = OrdersRepository(shop_session)
+
+    first = await repo.close_used(order.id, sold=True, closed_by=7)
+    again = await repo.close_used(order.id, sold=False, closed_by=9)
+
+    assert first.already_closed is False
+    assert first.closed_at is not None
+    assert [notice.message_id for notice in first.notices] == [41]
+    assert again.already_closed is True
+    assert again.closed_at is None
+    assert again.notices == []
+    assert await shop_session.scalar(
+        select(UsedStick.status).where(UsedStick.id == stick.id)
+    ) == UsedStickStatus.SOLD
+    assert await shop_session.scalar(
+        select(UsedOrder.status).where(UsedOrder.id == order.id)
+    ) == UsedOrderStatus.SOLD
+    assert await shop_session.scalar(
+        select(UsedOrder.closed_by).where(UsedOrder.id == order.id)
+    ) == 7
 
 
 async def test_waiting_merges_shop_and_used_oldest_first(shop_session):
