@@ -7,7 +7,7 @@
 from dataclasses import dataclass
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +41,8 @@ _PRESENTER = CardPresenter()
 _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
 _CANNOT_RESERVE = "Столько сейчас забронировать нельзя"
+_RESERVING = "Заявка уже оформляется"
+_TELEGRAM_ERRORS = (TelegramBadRequest, TelegramForbiddenError)
 
 
 @dataclass(frozen=True)
@@ -134,8 +136,12 @@ async def _show(
     markup: InlineKeyboardMarkup | None,
     photo: str | None,
 ) -> None:
-    """Первый экран — новое сообщение. Дальше карточку и вопросы ведёт CardPresenter."""
-    if isinstance(target, CallbackQuery):
+    """Первый экран — новое сообщение. Дальше карточку и вопросы ведёт CardPresenter.
+
+    Уже отвеченный колбэк (_ShownCallback) тоже правится через CardPresenter:
+    повторный answer() не уходит в Telegram.
+    """
+    if not isinstance(target, Message):
         try:
             await _PRESENTER.show(target, text, markup, photo)
         except TelegramBadRequest as exc:
@@ -177,6 +183,18 @@ async def _edit_html(
             raise
 
 
+async def _ignore_telegram(call) -> bool:
+    """Доставка в Telegram не должна ронять уже записанную бронь.
+
+    False — сообщение не ушло, сессию после этого коммитить не нужно.
+    """
+    try:
+        await call
+    except _TELEGRAM_ERRORS:
+        return False
+    return True
+
+
 async def _show_card(
     target: Message | CallbackQuery,
     items: list[StockItem],
@@ -208,6 +226,20 @@ async def _show_next(
         step_keyboard(step.options(matched), step.key, back=_has_progress(selection)),
         photo,
     )
+
+
+def _reopen_stock(selection: Selection, items: list[StockItem]) -> None:
+    """Снимает количество. Если вариант раскупили — ещё и шаги без остатка.
+
+    pick убирает qty. Пока под выбор ничего нет, back снимает последний ручной
+    шаг: дальше вопрос количества или фирмы, а не карточка «Пока нет» с «Оформить».
+    """
+    selection.pick("qty", 0)
+    while items and not any(selection.matches(item) for item in items):
+        before = selection.to_state()
+        selection.back()
+        if selection.to_state() == before:
+            return
 
 
 def _staff_text(card: ProductCard, customer: Customer) -> str:
@@ -263,6 +295,8 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
         return
     selection = Selection(section=section)
     items = await StockLoader().load(session, section)
+    # Мастер б/у и подтверждение импорта не должны остаться в state витрины.
+    await state.clear()
     await _show_next(message, state, selection, items)
 
 
@@ -311,6 +345,9 @@ async def confirm_order(
     session: AsyncSession,
 ) -> None:
     data = await state.get_data()
+    if data.get("stage") == "reserving":
+        await callback.answer(_RESERVING, show_alert=True)
+        return
     selection = _from_state(data)
     if selection is None or data.get("stage") != "confirm":
         await callback.answer(_RESTART, show_alert=True)
@@ -318,6 +355,8 @@ async def confirm_order(
     if selection.qty <= 0:
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
         return
+    # До первого запроса в базу: повторный тап видит reserving и не пишет вторую бронь.
+    await state.update_data(stage="reserving")
     items = await StockLoader().load(session, selection.section)
     card = ProductCard.from_items(items, selection)
     service = ReservationService(session)
@@ -325,8 +364,14 @@ async def confirm_order(
     created = [] if customer is None else await service.reserve(selection, customer)
     if customer is None or not created:
         await session.commit()
-        await state.set_data(selection.to_state())
         fresh = await StockLoader().load(session, selection.section)
+        free = sum(item.free for item in fresh if selection.matches(item))
+        if free < selection.qty:
+            _reopen_stock(selection, fresh)
+            await callback.answer(_CANNOT_RESERVE, show_alert=True)
+            await _show_next(_ShownCallback(callback.message), state, selection, fresh)
+            return
+        await state.set_data(selection.to_state())
         fresh_card = ProductCard.from_items(fresh, selection)
         await callback.answer(_CANNOT_RESERVE, show_alert=True)
         try:
@@ -342,23 +387,27 @@ async def confirm_order(
         return
     order_no = int(created[0].order_no or created[0].id)
     await session.commit()
+    await state.clear()
     await session.refresh(customer)
     for row in created:
         await session.refresh(row)
-    await _notify_staff(callback.bot, session, created, card, customer)
-    await session.commit()
-    await callback.answer()
-    await _edit_html(
-        callback,
-        CheckoutText.accepted_caption(card.text.splitlines(), order_no),
-        seller_keyboard(card.seller_text),
+    if await _ignore_telegram(_notify_staff(callback.bot, session, created, card, customer)):
+        await session.commit()
+    await _ignore_telegram(callback.answer())
+    await _ignore_telegram(
+        _edit_html(
+            callback,
+            CheckoutText.accepted_caption(card.text.splitlines(), order_no),
+            seller_keyboard(card.seller_text),
+        )
     )
     if callback.message is not None:
-        await callback.message.answer(
-            CheckoutText.template(f"Заявка №{order_no}"),
-            parse_mode="HTML",
+        await _ignore_telegram(
+            callback.message.answer(
+                CheckoutText.template(f"Заявка №{order_no}"),
+                parse_mode="HTML",
+            )
         )
-    await state.clear()
 
 
 @router.callback_query(CatalogCB.filter(F.step.not_in(_SERVICE_STEPS)))
