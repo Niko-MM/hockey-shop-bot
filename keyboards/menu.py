@@ -12,7 +12,6 @@ BTN_STOCK = "В наличии"
 BTN_SERVICE = "Сервис"
 BTN_USED_JOURNAL = "Журнал б/у"
 BTN_ORDERS = "Заявки"
-BTN_AS_BUYER = "Как покупатель"
 BTN_STICKS = "Клюшки"
 BTN_GEAR = "Форма"
 BTN_ACCESSORIES = "Аксессуары"
@@ -32,7 +31,7 @@ BTN_DECK_NEXT = "›"
 def staff_menu() -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton(text=BTN_ADD_USED), KeyboardButton(text=BTN_ORDERS)],
-        [KeyboardButton(text=BTN_SERVICE), KeyboardButton(text=BTN_AS_BUYER)],
+        [KeyboardButton(text=BTN_SERVICE)],
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 

@@ -9,13 +9,12 @@ from sqlalchemy import select
 from config import settings
 from db.shop_engine import shop_session_maker
 from db.shop_models import DirectTopic
-from keyboards.menu import BTN_AS_BUYER, SWITCH_TEXT, buyer_menu
+from keyboards.menu import SWITCH_TEXT, buyer_menu
 
 router = Router()
 
 
 @router.message(Command("shop"))
-@router.message(F.text == BTN_AS_BUYER)
 async def open_buyer_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
