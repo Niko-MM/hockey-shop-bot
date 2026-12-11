@@ -1,12 +1,13 @@
-"""Поиск товара для списания по номеру. Сессию не коммитит."""
+"""Поиск и атомарное списание по номеру. Сессию не коммитит."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import (
@@ -64,8 +65,23 @@ class WriteoffTarget:
     order_id: int | None = None
 
 
+@dataclass(frozen=True)
+class WriteoffResult:
+    """Итог атомарного списания.
+
+    done — строка изменилась. notices — карточки закрытой заявки.
+    closed_at — момент закрытия заявки; у свободной б/у его нет.
+    text — подпись карточки, здесь остаётся пустой.
+    """
+
+    done: bool
+    notices: Sequence[object] = ()
+    closed_at: datetime | None = None
+    text: str = ""
+
+
 class WriteoffRepository:
-    """Поиск по номеру для списания. Сессию не коммитит."""
+    """Поиск и списание по номеру. Сессию не коммитит."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -83,6 +99,112 @@ class WriteoffRepository:
         if order is not None:
             return order
         return await self._find_batch(n)
+
+    async def apply(self, kind: str, key: int, closed_by: int) -> WriteoffResult:
+        """Списывает одну цель. Сессию не коммитит.
+
+        used и available — статус written_off.
+        used с waiting-заявкой — закрытие как продажа, её notices в ответе.
+        order — продажа по первой waiting-брони с этим order_no.
+        batch — минус одна штука, если свободный остаток больше нуля.
+        Пустой UPDATE и уже закрытая заявка — done=False.
+        """
+        if kind == "used":
+            return await self._apply_used(key, closed_by)
+        if kind == "order":
+            return await self._apply_order(key, closed_by)
+        if kind == "batch":
+            return await self._apply_batch(key)
+        return WriteoffResult(done=False)
+
+    async def _apply_used(self, key: int, closed_by: int) -> WriteoffResult:
+        updated = await self._session.execute(
+            update(UsedStick)
+            .where(
+                UsedStick.id == key,
+                UsedStick.status == UsedStickStatus.AVAILABLE,
+            )
+            .values(status=UsedStickStatus.WRITTEN_OFF)
+        )
+        if updated.rowcount == 1:
+            return WriteoffResult(done=True)
+
+        order_id = await self._session.scalar(
+            select(UsedOrder.id)
+            .where(
+                UsedOrder.stick_id == key,
+                UsedOrder.status == UsedOrderStatus.WAITING,
+            )
+            .order_by(UsedOrder.id)
+            .limit(1)
+        )
+        if order_id is None:
+            return WriteoffResult(done=False)
+
+        closed = await OrdersRepository(self._session).close_used(
+            order_id,
+            sold=True,
+            closed_by=closed_by,
+        )
+        if closed.already_closed:
+            return WriteoffResult(done=False)
+        return WriteoffResult(
+            done=True,
+            notices=tuple(closed.notices),
+            closed_at=closed.closed_at,
+        )
+
+    async def _apply_order(self, key: int, closed_by: int) -> WriteoffResult:
+        first_id = await self._session.scalar(
+            select(ShopReservation.id)
+            .where(
+                ShopReservation.order_no == key,
+                ShopReservation.status == ReservationStatus.WAITING,
+            )
+            .order_by(ShopReservation.id)
+            .limit(1)
+        )
+        if first_id is None:
+            return WriteoffResult(done=False)
+
+        closed = await OrdersRepository(self._session).close_reservation(
+            first_id,
+            sold=True,
+            closed_by=closed_by,
+        )
+        if closed.already_closed:
+            return WriteoffResult(done=False)
+        return WriteoffResult(
+            done=True,
+            notices=tuple(closed.notices),
+            closed_at=closed.closed_at,
+        )
+
+    async def _apply_batch(self, key: int) -> WriteoffResult:
+        """Минус одна свободная штука одним UPDATE.
+
+        Условие — остаток больше суммы waiting-броней этой партии.
+        """
+        held = (
+            select(func.coalesce(func.sum(ShopReservation.quantity), 0))
+            .where(
+                ShopReservation.batch_id == key,
+                ShopReservation.status == ReservationStatus.WAITING,
+            )
+            .scalar_subquery()
+        )
+        updated = await self._session.execute(
+            update(ShopBatch)
+            .where(
+                ShopBatch.id == key,
+                ShopBatch.remaining_quantity - held > 0,
+            )
+            .values(remaining_quantity=ShopBatch.remaining_quantity - 1)
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            return WriteoffResult(done=False)
+        return WriteoffResult(done=True)
 
     async def _find_used(self, n: int) -> WriteoffTarget | None:
         stick = await self._session.get(UsedStick, n)
