@@ -137,11 +137,18 @@ async def open_orders(message: Message, state: FSMContext, session: AsyncSession
 
 @router.callback_query(ShopCB.filter(F.action == "orders"))
 async def show_orders(callback: CallbackQuery, session: AsyncSession) -> None:
-    """«« Заявки» с карточки: тот же список в этом сообщении."""
+    """«« Заявки» с карточки. Фото удаляется, список приходит новым сообщением."""
     text, markup = await _orders_screen(session)
     await callback.answer()
     message = callback.message
     if isinstance(message, Message):
+        if message.photo:
+            try:
+                await message.delete()
+            except TelegramBadRequest:
+                pass
+            await message.answer(text, reply_markup=markup)
+            return
         await _show_text(message, text, markup)
         return
     if callback.from_user is not None:
@@ -168,15 +175,29 @@ async def open_reservation(
         None,
     )
     await callback.answer()
-    card = _card_text(reservation, view)
+    text = _card_text(reservation, view)
     markup = reservation_admin_keyboard(reservation.id, back=True)
     if isinstance(message, Message):
-        await _show_text(message, card, markup)
+        if view is not None and view.photo_file_id:
+            try:
+                await message.delete()
+            except TelegramBadRequest:
+                pass
+            try:
+                await message.answer_photo(
+                    view.photo_file_id,
+                    caption=text,
+                    reply_markup=markup,
+                )
+            except TelegramBadRequest:
+                await message.answer(text, reply_markup=markup)
+            return
+        await _show_text(message, text, markup)
         return
     if callback.from_user is not None:
         await callback.bot.send_message(
             callback.from_user.id,
-            card,
+            text,
             reply_markup=markup,
         )
 
