@@ -29,6 +29,27 @@ class ReviewRepository:
         )
         return review_id is not None
 
+    async def count_pending(self) -> int:
+        """Сколько отзывов со статусом pending."""
+        count = await self._session.scalar(
+            select(func.count()).select_from(Review).where(Review.status == _PENDING)
+        )
+        return int(count or 0)
+
+    async def list_pending(self, limit: int = 50) -> list[Review]:
+        """Очередь модерации: pending от старых к новым, вместе с фото.
+
+        Сначала меньший created_at, при равенстве — меньший id.
+        """
+        rows = await self._session.scalars(
+            select(Review)
+            .where(Review.status == _PENDING)
+            .order_by(Review.created_at.asc(), Review.id.asc())
+            .limit(limit)
+            .options(selectinload(Review.photos))
+        )
+        return list(rows.all())
+
     async def create_review(
         self,
         user_id: int,
