@@ -6,3 +6,6 @@ __pycache__/
 *.db
 *.sqlite3
 *.log
+
+data/*.db-wal
+data/*.db-shm
