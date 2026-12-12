@@ -16,6 +16,7 @@ BTN_STICKS = "Клюшки"
 BTN_GEAR = "Форма"
 BTN_ACCESSORIES = "Аксессуары"
 BTN_REPAIRED = "Ремонтные"
+BTN_REVIEWS = "⭐ Отзывы"
 BTN_KIND_PLAYER = "Полевая"
 BTN_KIND_GOALIE = "Вратарская"
 BTN_GRIP_LEFT = "Левый"
@@ -68,6 +69,7 @@ def buyer_menu() -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton(text=BTN_STICKS), KeyboardButton(text=BTN_REPAIRED)],
         [KeyboardButton(text=BTN_GEAR), KeyboardButton(text=BTN_ACCESSORIES)],
+        [KeyboardButton(text=BTN_REVIEWS)],
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
