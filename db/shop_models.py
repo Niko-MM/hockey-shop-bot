@@ -488,3 +488,21 @@ class ReviewPhoto(ShopBase):
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     review: Mapped["Review"] = relationship(back_populates="photos")
+
+
+class ImportHistory(ShopBase):
+    """Запись импорта прайса. snapshot_json хранит состояние партий до изменений, чтобы откатить."""
+
+    __tablename__ = "import_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    applied_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sheet_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    summary: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    snapshot_json: Mapped[str] = mapped_column(Text, nullable=False)
+    reverted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -34,18 +34,18 @@ shop_session_maker = async_sessionmaker(
 
 
 def _backup_shop_db() -> None:
-    """Снимок data/shop.db в data/backup перед первой миграцией отзывов.
+    """Снимок data/shop.db в data/backup перед первой миграцией истории импортов.
 
     Имя как у прежних копий: shop-ГГГГММДД-ЧЧММ.db. Повтор не нужен, если файла
-    базы нет, таблицы reviews уже есть или свежая копия не старше самой базы.
+    базы нет, таблицы import_history уже есть или свежая копия не старше самой базы.
     """
     if not SHOP_DB_PATH.is_file():
         return
     with sqlite3.connect(SHOP_DB_PATH) as connection:
-        has_reviews = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reviews'"
+        has_import_history = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_history'"
         ).fetchone()
-    if has_reviews:
+    if has_import_history:
         return
     backup_dir = SHOP_DB_PATH.parent / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -65,7 +65,8 @@ def _backup_shop_db() -> None:
 def _migrate_shop_schema(sync_conn) -> None:
     """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет.
 
-    Таблицы reviews и review_photos создаёт create_all (CREATE TABLE IF NOT EXISTS).
+    Таблицы reviews, review_photos и import_history создаёт create_all
+    (CREATE TABLE IF NOT EXISTS).
     """
     # Таблицы ещё нет — фото переносим один раз. Иначе очищенные снимки вернулись бы.
     fresh = not inspect(sync_conn).has_table("model_photos")
