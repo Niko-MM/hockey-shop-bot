@@ -773,12 +773,12 @@ async def test_text_previews_and_only_send_creates_review(flow, monkeypatch):
     assert preview.photo == "file-stick"
     assert "Максим" in (preview.caption or "")
     assert "Отличная клюшка" in (preview.caption or "")
-    assert _by_action(preview.reply_markup, "send").text == "✅ Отправить на публикацию"
+    assert _by_action(preview.reply_markup, "send").text == "✅ Отправить"
     assert [ReviewCB.unpack(item).action for row in _callbacks(preview.reply_markup) for item in row if item] == [
         "add_photos",
         "edit_text",
-        "send",
         "cancel",
+        "send",
     ]
     prompt = next(
         call
@@ -788,7 +788,7 @@ async def test_text_previews_and_only_send_creates_review(flow, monkeypatch):
     assert prompt.parse_mode == "HTML"
     assert "<b>Напишите текст отзыва</b>" in prompt.text
     assert "<blockquote>" in prompt.text
-    assert "800" in prompt.text
+    assert "Ваш опыт поможет другим игрокам с выбором!" in prompt.text
     assert _by_action(prompt.reply_markup, "back_photos")
     assert not any(
         isinstance(method, SendPhoto) and method.chat_id in {OWNER_ID, ADMIN_ID} for method in flow.api.calls
@@ -1232,7 +1232,12 @@ async def test_back_rating_returns_to_score(flow):
     assert data["rating"] == 4
     assert data["adding_photos"] is False
     photos_step = _of(flow.api.calls, EditMessageText)[-1]
-    assert photos_step.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert photos_step.parse_mode == "HTML"
+    assert photos_step.text == (
+        "📸 <b>Прикрепите фото к отзыву</b>\n\n"
+        "<blockquote>Отправьте от <b>1 до 10 фотографий</b> вашего заказа "
+        "(можно одним снимком или сразу альбомом).</blockquote>"
+    )
     assert _callbacks(photos_step.reply_markup) == _callbacks(
         review_photos_step_kb(can_finish_add=False)
     )
@@ -1280,7 +1285,12 @@ async def test_back_photos_returns_to_photo_step(flow):
     assert data["photo_file_ids"] == ["file-stick"]
     assert data["adding_photos"] is False
     edited = _of(flow.api.calls, EditMessageText)[-1]
-    assert edited.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert edited.parse_mode == "HTML"
+    assert edited.text == (
+        "📸 <b>Прикрепите фото к отзыву</b>\n\n"
+        "<blockquote>Отправьте от <b>1 до 10 фотографий</b> вашего заказа "
+        "(можно одним снимком или сразу альбомом).</blockquote>"
+    )
     assert _callbacks(edited.reply_markup) == _callbacks(review_photos_step_kb(can_finish_add=False))
 
 
@@ -1296,7 +1306,12 @@ async def test_add_photos_appends_and_previews(flow, monkeypatch):
     assert await flow.state(BUYER_ID).get_state() == ReviewForm.photos.state
     assert (await flow.state(BUYER_ID).get_data())["adding_photos"] is True
     ask = _sent_with_action(flow.api.calls, "to_preview")
-    assert ask.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert ask.parse_mode == "HTML"
+    assert ask.text == (
+        "📸 <b>Прикрепите фото к отзыву</b>\n\n"
+        "<blockquote>Отправьте от <b>1 до 10 фотографий</b> вашего заказа "
+        "(можно одним снимком или сразу альбомом).</blockquote>"
+    )
     assert _callbacks(ask.reply_markup) == _callbacks(review_photos_step_kb(can_finish_add=True))
 
     await flow.send(buyer, photo="file-extra")

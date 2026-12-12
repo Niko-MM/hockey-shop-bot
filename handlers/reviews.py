@@ -102,12 +102,16 @@ _ALBUM_BUTTONS = "Опубликовать или отклонить."
 
 _EMPTY = "Опубликованных отзывов пока нет."
 _ASK_RATING = "Оцени от 1 до 5."
-_ASK_PHOTOS = "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+_ASK_PHOTOS = (
+    "📸 <b>Прикрепите фото к отзыву</b>\n\n"
+    "<blockquote>Отправьте от <b>1 до 10 фотографий</b> вашего заказа "
+    "(можно одним снимком или сразу альбомом).</blockquote>"
+)
 _NEED_PHOTO = "Без фото отзыв не отправить. Пришли хотя бы одно фото."
 _ASK_TEXT = (
-    "✍️ <b>Напишите текст отзыва</b>\n"
-    "<blockquote>Что за клюшка и чем она вам зашла — пара предложений достаточно.</blockquote>\n"
-    f"До {_TEXT_LIMIT} символов."
+    "✍️ <b>Напишите текст отзыва</b>\n\n"
+    "<blockquote>Расскажите, что заказывали, как подошло, о доставке. "
+    "Ваш опыт поможет другим игрокам с выбором!</blockquote>"
 )
 _TEXT_LONG = f"Слишком длинный текст. Нужно не больше {_TEXT_LIMIT} символов."
 _NEED_TEXT = "Напиши текст отзыва."
@@ -901,11 +905,13 @@ async def pick_rating(
     markup = review_photos_step_kb(can_finish_add=False)
     message = callback.message
     if isinstance(message, Message):
-        await _edit_or_send(message, state, _ASK_PHOTOS, markup)
+        await _edit_or_send(message, state, _ASK_PHOTOS, markup, html=True)
         return
     chat_id = _chat_id(callback)
     if chat_id is not None:
-        sent = await callback.bot.send_message(chat_id, _ASK_PHOTOS, reply_markup=markup)
+        sent = await callback.bot.send_message(
+            chat_id, _ASK_PHOTOS, reply_markup=markup, parse_mode="HTML"
+        )
         await _remember_service(state, sent.message_id)
 
 
@@ -939,11 +945,13 @@ async def review_back_photos(callback: CallbackQuery, state: FSMContext) -> None
     markup = review_photos_step_kb(can_finish_add=False)
     message = callback.message
     if isinstance(message, Message):
-        await _edit_or_send(message, state, _ASK_PHOTOS, markup)
+        await _edit_or_send(message, state, _ASK_PHOTOS, markup, html=True)
         return
     chat_id = _chat_id(callback)
     if chat_id is not None:
-        sent = await callback.bot.send_message(chat_id, _ASK_PHOTOS, reply_markup=markup)
+        sent = await callback.bot.send_message(
+            chat_id, _ASK_PHOTOS, reply_markup=markup, parse_mode="HTML"
+        )
         await _remember_service(state, sent.message_id)
 
 
@@ -1112,6 +1120,7 @@ async def review_add_photos(callback: CallbackQuery, state: FSMContext) -> None:
     sent = await message.answer(
         _ASK_PHOTOS,
         reply_markup=review_photos_step_kb(can_finish_add=True),
+        parse_mode="HTML",
     )
     await _remember_service(state, sent.message_id)
 

@@ -162,11 +162,11 @@ def review_confirm_kb(can_add_more_photos: bool = True) -> InlineKeyboardMarkup:
             callback_data=ReviewCB(action="add_photos").pack(),
         )
     builder.button(text="✏️ Изменить текст", callback_data=ReviewCB(action="edit_text").pack())
+    builder.button(text="🗑 Удалить", callback_data=ReviewCB(action="cancel").pack())
     builder.button(
-        text="✅ Отправить на публикацию",
+        text="✅ Отправить",
         callback_data=ReviewCB(action="send").pack(),
     )
-    builder.button(text="🗑 Удалить", callback_data=ReviewCB(action="cancel").pack())
     builder.adjust(1, 1, 2) if can_add_more_photos else builder.adjust(1, 2)
     return builder.as_markup()
 
