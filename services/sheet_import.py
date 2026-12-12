@@ -21,6 +21,7 @@ from db.shop_models import (
     VariantValue,
 )
 from repositories.catalog_writer import CatalogWriter, CategorySectionError, Change
+from services.import_history import ImportHistoryService
 from services.import_schema import (
     STANDARD,
     STICKS_CATEGORY,
@@ -41,6 +42,14 @@ class ImportPreview:
     zeroed_count: int
     errors: list[RowError]
     changes: list[str]
+
+
+# Подписи разделов, как в кабинете импорта.
+_SHEET_TITLES = {
+    "sticks": "Клюшки",
+    "gear": "Форма",
+    "accessories": "Аксессуары",
+}
 
 
 class SheetImporter:
@@ -65,9 +74,22 @@ class SheetImporter:
         self._session.expire_all()
         return result
 
-    async def apply(self, csv_text: str) -> ImportPreview:
-        """Пишет тот же снимок в текущую сессию. Коммит остаётся вызывающему."""
-        return await self._snapshot(csv_text)
+    async def apply(self, csv_text: str, applied_by: int | None = None) -> ImportPreview:
+        """Пишет тот же снимок в текущую сессию. Коммит остаётся вызывающему.
+
+        Если остаток или цена партий изменились, снимок до правки кладётся в историю.
+        applied_by — кто применил лист; без него в историю пишется 0.
+        """
+        result = await self._snapshot(csv_text)
+        if self._created_batch_ids or self._updated_batches:
+            await ImportHistoryService(self._session).record_import(
+                applied_by=applied_by or 0,
+                sheet_name=_SHEET_TITLES.get(self._schema.section, self._schema.section),
+                summary=_import_summary(result),
+                created_batch_ids=self._created_batch_ids,
+                updated_batches=self._updated_batches,
+            )
+        return result
 
     def _column_maps(self) -> tuple[dict[str, str], dict[str, str]]:
         # Ключ ячейки — название столбца: parse_row ждёт «фирма», а не внутренний алиас.
@@ -76,6 +98,9 @@ class SheetImporter:
         return required, optional
 
     async def _snapshot(self, csv_text: str) -> ImportPreview:
+        self._created_batch_ids: list[int] = []
+        self._updated_batches: list[dict[str, int]] = []
+        self._snapshot_ids: set[int] = set()
         required, optional = self._column_maps()
         _mapping, rows, error = iter_sheet_rows(csv_text, required, optional)
         if error is not None:
@@ -130,6 +155,7 @@ class SheetImporter:
                     created += 1
                 elif _price_or_qty_changed(result):
                     updated += 1
+                await self._note_upsert(variant_id, result)
 
         zeroed = await self._zero_missing(seen, protected, errors, changes)
         await self._session.flush()
@@ -314,10 +340,48 @@ class SheetImporter:
                 errors.append(RowError(0, f"{label}: нет на листе, в бронях {held}"))
                 continue
             old_qty = batch.remaining_quantity
+            old_price = int(batch.sell_price)
             batch.remaining_quantity = 0
             zeroed += 1
             changes.append(f"{label}: {old_qty} → 0 шт")
+            self._note_zero(batch.id, old_qty, old_price)
         return zeroed
+
+    async def _note_upsert(self, variant_id: int | None, result: Change) -> None:
+        """Новая партия — в created. У изменённой запоминаем остаток и цену до правки."""
+        if variant_id is None:
+            return
+        batch_id = await self._session.scalar(
+            select(ShopBatch.id).where(
+                ShopBatch.variant_id == variant_id,
+                ShopBatch.city_id == self._city.id,
+            )
+        )
+        if batch_id is None or batch_id in self._snapshot_ids:
+            return
+        if result.created:
+            self._created_batch_ids.append(batch_id)
+            self._snapshot_ids.add(batch_id)
+            return
+        if result.old_qty == result.new_qty and result.old_price == result.new_price:
+            return
+        self._updated_batches.append(
+            {
+                "batch_id": batch_id,
+                "old_qty": result.old_qty,
+                "old_price": result.old_price,
+            }
+        )
+        self._snapshot_ids.add(batch_id)
+
+    def _note_zero(self, batch_id: int, old_qty: int, old_price: int) -> None:
+        """Партия пропала с листа: в снимок кладём остаток и цену до обнуления."""
+        if batch_id in self._snapshot_ids:
+            return
+        self._updated_batches.append(
+            {"batch_id": batch_id, "old_qty": old_qty, "old_price": old_price}
+        )
+        self._snapshot_ids.add(batch_id)
 
     async def _waiting(self, batch_id: int) -> int:
         """Сколько штук держат брони waiting. Проданные и отменённые не держат."""
@@ -395,6 +459,14 @@ def _label(brand: str, model: str, attrs: list[tuple[str, str]]) -> str:
         return base
     tail = ", ".join(f"{name} {value}" for name, value in attrs)
     return f"{base}, {tail}"
+
+
+def _import_summary(result: ImportPreview) -> str:
+    return (
+        f"создано {result.created_count} / "
+        f"обновлено {result.updated_count} / "
+        f"обнулено {result.zeroed_count}"
+    )
 
 
 def _transition(label: str, change: Change) -> str:
