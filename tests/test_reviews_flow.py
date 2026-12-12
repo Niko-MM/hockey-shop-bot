@@ -1,7 +1,11 @@
-"""Карусель, форма и модерация отзывов. Telegram не вызывается: сессия бота запоминает методы."""
+"""Карусель, форма и модерация отзывов. Telegram не вызывается: сессия бота запоминает методы.
+
+Список «Заявки» у персонала идёт через роутер заявок в том же диспетчере.
+"""
 
 import contextvars
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 import pytest_asyncio
@@ -34,11 +38,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.shop_models import Review
+from db.shop_models import Review, UsedOrder, UsedOrderStatus, UsedStick, UsedStickStatus
+from handlers.orders import _REVIEW_ALBUMS, router as orders_router
 from handlers.reviews import ReviewForm, _NOTICES, moderation_notices, router as reviews_router
-from keyboards.menu import BTN_REVIEWS
-from keyboards.reviews import ReviewCB, format_public_review, review_moderation_kb, reviews_carousel_kb
+from keyboards.callbacks import ShopCB
+from keyboards.menu import BTN_ORDERS, BTN_REVIEWS
+from keyboards.reviews import (
+    ReviewCB,
+    format_moderation_review,
+    format_public_review,
+    review_moderation_kb,
+    reviews_carousel_kb,
+)
+from keyboards.shop import orders_list_keyboard
 from repositories.admins import AdminRepository
+from repositories.orders import OrdersRepository
 from repositories.reviews import ReviewRepository
 
 pytestmark = pytest.mark.asyncio
@@ -55,6 +69,12 @@ _PENDING = "У тебя уже есть отзыв на модерации."
 _ALREADY = "Отзыв уже обработан"
 _PUBLISHED = "Отзыв опубликован"
 _DECLINED = "Отзыв отклонён"
+_ORDERS_BACK = "« Заявки"
+_ALBUM_BUTTONS = "Опубликовать или отклонить."
+_REVIEW_OLD = datetime(2026, 12, 11, 8, 5, tzinfo=timezone.utc)
+_REVIEW_NEW = datetime(2026, 12, 11, 9, 5, tzinfo=timezone.utc)
+_ORDER_AT = datetime(2026, 12, 11, 10, 5, tzinfo=timezone.utc)
+_HIDDEN_AT = datetime(2026, 12, 11, 7, 5, tzinfo=timezone.utc)
 _AUTHOR_OK = "🎉 Ваш отзыв опубликован и уже появился в разделе «⭐ Отзывы»!"
 _AUTHOR_NO = "К сожалению, ваш отзыв не прошёл модерацию."
 OLDEST = datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc)
@@ -83,6 +103,7 @@ class _SessionMiddleware(BaseMiddleware):
 _DP = Dispatcher()
 _DP.update.middleware(_SessionMiddleware())
 _DP.include_router(reviews_router)
+_DP.include_router(orders_router)
 
 
 class _Api(BaseSession):
@@ -99,6 +120,7 @@ class _Api(BaseSession):
         self.ignored: list[object] = []
         self.failed: list[object] = []
         self.blocked: list[SendMessage] = []
+        self.media_groups: list[tuple[SendMediaGroup, list[int]]] = []
         self.forbidden: set[int] = set()
         self.fail_edits = False
         self.fail_answer = False
@@ -215,6 +237,7 @@ class _Api(BaseSession):
                 messages.append(
                     self._outgoing(method.chat_id, caption=item.caption, photo=photo)
                 )
+            self.media_groups.append((method, [item.message_id for item in messages]))
             return messages
         if isinstance(method, EditMessageCaption):
             self._remember(method.chat_id, method.message_id, caption=method.caption, markup=method.reply_markup)
@@ -267,8 +290,10 @@ class _Flow:
 @pytest.fixture(autouse=True)
 def _clear_review_notices():
     _NOTICES.clear()
+    _REVIEW_ALBUMS.clear()
     yield
     _NOTICES.clear()
+    _REVIEW_ALBUMS.clear()
 
 
 @pytest_asyncio.fixture
@@ -443,6 +468,103 @@ def _author_text(action: str) -> str:
 
 def _answer_text(action: str) -> str:
     return _PUBLISHED if action == "approved" else _DECLINED
+
+
+async def _orders_env(session: AsyncSession, monkeypatch) -> None:
+    await _staff_env(session, monkeypatch)
+    monkeypatch.setattr("keyboards.shop.datetime", _FrozenDateTime)
+    monkeypatch.setattr("handlers.orders.datetime", _FrozenDateTime)
+
+
+async def _pending_review(
+    session: AsyncSession,
+    user_id: int,
+    name: str,
+    rating: int,
+    text: str,
+    photos: list[str],
+    created_at: datetime,
+) -> Review:
+    review = await ReviewRepository(session).create_review(user_id, name, rating, text, photos)
+    review.created_at = created_at
+    await session.flush()
+    return review
+
+
+async def _waiting_order(session: AsyncSession, created_at: datetime, stick_id: int = 21) -> UsedOrder:
+    stick = UsedStick(
+        id=stick_id,
+        kind="player",
+        grip="left",
+        price=Decimal("2500.00"),
+        description="Bauer",
+        status=UsedStickStatus.RESERVED,
+    )
+    session.add(stick)
+    await session.flush()
+    order = UsedOrder(
+        stick_id=stick.id,
+        customer_id=None,
+        status=UsedOrderStatus.WAITING,
+        created_at=created_at,
+    )
+    session.add(order)
+    await session.flush()
+    return order
+
+
+def _sent_text(user: User, method: SendMessage, api: _Api) -> Message:
+    return _text_card(
+        int(method.chat_id),
+        user,
+        method.text or "",
+        _delivery_id(api, method),
+        method.reply_markup,
+    )
+
+
+def _media_ids(api: _Api, method: SendMediaGroup) -> list[int]:
+    for sent, message_ids in api.media_groups:
+        if sent is method:
+            return message_ids
+    raise AssertionError("media group")
+
+
+def _targets(markup) -> list[tuple[str, str, int]]:
+    found: list[tuple[str, str, int]] = []
+    if markup is None:
+        return found
+    for row in markup.inline_keyboard:
+        for button in row:
+            data = button.callback_data
+            if not data:
+                continue
+            if data.startswith("rev"):
+                unpacked = ReviewCB.unpack(data)
+                found.append(("rev", unpacked.action, unpacked.item_id))
+            else:
+                unpacked = ShopCB.unpack(data)
+                found.append(("shp", unpacked.action, unpacked.item_id))
+    return found
+
+
+async def _open_orders(flow: _Flow, user: User) -> SendMessage:
+    before = len(flow.api.calls)
+    await flow.send(user, text=BTN_ORDERS)
+    sent = _of(flow.api.calls[before:], SendMessage)
+    assert len(sent) == 1
+    assert sent[0].chat_id == user.id
+    return sent[0]
+
+
+def _back_button(markup):
+    assert markup is not None
+    button = markup.inline_keyboard[-1][0]
+    assert button.text == _ORDERS_BACK
+    unpacked = ShopCB.unpack(button.callback_data)
+    assert unpacked.action == "orders"
+    assert unpacked.item_id == 0
+    return button
 
 
 async def test_empty_carousel_has_no_arrows(flow):
@@ -936,3 +1058,403 @@ async def test_buyer_cannot_moderate(flow, monkeypatch):
     assert stored is not None
     assert stored.status == "pending"
     assert stored.moderated_by is None
+
+
+async def test_orders_list_shows_pending_reviews_with_orders(flow, monkeypatch):
+    """В «Заявках» pending-отзыв стоит в одном списке с заявкой, старые сверху.
+
+    Опубликованный отзыв в кнопки не попадает.
+    """
+    await _orders_env(flow.session, monkeypatch)
+    await _approved(flow.session, 601, "Опубликован", 5, "уже в ленте", "photo-ok", _HIDDEN_AT)
+    review = await _pending_review(
+        flow.session,
+        BUYER_ID,
+        "Максим",
+        5,
+        "Отличная клюшка",
+        ["file-stick"],
+        _REVIEW_OLD,
+    )
+    order = await _waiting_order(flow.session, _ORDER_AT)
+    review_id = review.id
+    order_id = order.id
+    flow.session.expire_all()
+
+    opened = await _open_orders(flow, _owner())
+
+    assert opened.text == "Заявок: 1, отзывов: 1. Старые сверху."
+    views = await OrdersRepository(flow.session).waiting()
+    pending = await ReviewRepository(flow.session).list_pending()
+    assert [(view.kind, view.order_id) for view in views] == [("used", order_id)]
+    assert [item.id for item in pending] == [review_id]
+    assert _callbacks(opened.reply_markup) == _callbacks(
+        orders_list_keyboard(views, pending_reviews=pending)
+    )
+    rows = opened.reply_markup.inline_keyboard
+    assert rows[0][0].text == f"⭐ Отзыв #{review_id} · Максим (5⭐)"
+    assert _targets(opened.reply_markup) == [
+        ("rev", "open", review_id),
+        ("shp", "uo_open", order_id),
+    ]
+    assert all("Опубликован" not in button.text for row in rows for button in row)
+
+
+async def test_orders_list_shows_pending_reviews_without_orders(flow, monkeypatch):
+    """Активных заявок нет — в «Заявках» остаются только ожидающие отзывы, старые сверху."""
+    await _orders_env(flow.session, monkeypatch)
+    await _approved(flow.session, 601, "Опубликован", 5, "уже в ленте", "photo-ok", _HIDDEN_AT)
+    rejected = await _pending_review(
+        flow.session,
+        602,
+        "Отказ",
+        1,
+        "не публикуем",
+        ["photo-no"],
+        _HIDDEN_AT,
+    )
+    assert await ReviewRepository(flow.session).moderate(rejected.id, "rejected", OWNER_ID) is not None
+    older = await _pending_review(
+        flow.session,
+        603,
+        "Старый",
+        4,
+        "давний",
+        ["photo-old"],
+        _REVIEW_OLD,
+    )
+    newer = await _pending_review(
+        flow.session,
+        604,
+        "Новый",
+        5,
+        "свежий",
+        ["photo-new"],
+        _REVIEW_NEW,
+    )
+    older_id = older.id
+    newer_id = newer.id
+    flow.session.expire_all()
+
+    opened = await _open_orders(flow, _owner())
+
+    assert await OrdersRepository(flow.session).waiting() == []
+    pending = await ReviewRepository(flow.session).list_pending()
+    assert [item.id for item in pending] == [older_id, newer_id]
+    assert opened.text == "Отзывов: 2. Старые сверху."
+    rows = opened.reply_markup.inline_keyboard
+    assert [button.text for row in rows for button in row] == [
+        f"⭐ Отзыв #{older_id} · Старый (4⭐)",
+        f"⭐ Отзыв #{newer_id} · Новый (5⭐)",
+    ]
+    assert _targets(opened.reply_markup) == [
+        ("rev", "open", older_id),
+        ("rev", "open", newer_id),
+    ]
+    assert _callbacks(opened.reply_markup) == _callbacks(
+        orders_list_keyboard([], pending_reviews=pending)
+    )
+
+
+async def test_open_review_from_orders_shows_moderation_card(flow, monkeypatch):
+    """Кнопка отзыва из «Заявок» открывает карточку модерации с «« Заявки»."""
+    await _orders_env(flow.session, monkeypatch)
+    review = await _pending_review(
+        flow.session,
+        BUYER_ID,
+        "Максим",
+        5,
+        "Отличная клюшка",
+        ["file-stick"],
+        _REVIEW_OLD,
+    )
+    review_id = review.id
+    flow.session.expire_all()
+    owner = _owner()
+    opened = await _open_orders(flow, owner)
+    list_id = _delivery_id(flow.api, opened)
+    before = len(flow.api.calls)
+
+    await flow.click(
+        owner,
+        ReviewCB(action="open", item_id=review_id).pack(),
+        _sent_text(owner, opened, flow.api),
+    )
+
+    fresh = flow.api.calls[before:]
+    answers = _of(fresh, AnswerCallbackQuery)
+    assert len(answers) == 1
+    assert not answers[0].text
+    assert not answers[0].show_alert
+    deleted = _of(fresh, DeleteMessage)
+    assert len(deleted) == 1
+    assert deleted[0].chat_id == OWNER_ID
+    assert deleted[0].message_id == list_id
+    photos = _of(fresh, SendPhoto)
+    assert len(photos) == 1
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    assert photos[0].chat_id == OWNER_ID
+    assert photos[0].photo == "file-stick"
+    assert photos[0].caption == format_moderation_review(stored)
+    assert "Автор: Максим" in (photos[0].caption or "")
+    assert "Отличная клюшка" in (photos[0].caption or "")
+    assert photos[0].parse_mode == "HTML"
+    assert _callbacks(photos[0].reply_markup) == _callbacks(
+        review_moderation_kb(review_id, back_to_orders=True)
+    )
+    _back_button(photos[0].reply_markup)
+    assert _of(fresh, (SendMessage, SendMediaGroup)) == []
+    assert _REVIEW_ALBUMS == {}
+
+
+async def test_open_review_album_from_orders(flow, monkeypatch):
+    """Альбом из нескольких фото: подпись на первом кадре, кнопки и «« Заявки» — следующим сообщением."""
+    await _orders_env(flow.session, monkeypatch)
+    review = await _pending_review(
+        flow.session,
+        BUYER_ID,
+        "Максим",
+        5,
+        "Три фото",
+        ["file-1", "file-2", "file-3"],
+        _REVIEW_OLD,
+    )
+    review_id = review.id
+    flow.session.expire_all()
+    owner = _owner()
+    opened = await _open_orders(flow, owner)
+    list_id = _delivery_id(flow.api, opened)
+    before = len(flow.api.calls)
+
+    await flow.click(
+        owner,
+        ReviewCB(action="open", item_id=review_id).pack(),
+        _sent_text(owner, opened, flow.api),
+    )
+
+    fresh = flow.api.calls[before:]
+    answers = _of(fresh, AnswerCallbackQuery)
+    assert len(answers) == 1
+    assert not answers[0].show_alert
+    deleted = _of(fresh, DeleteMessage)
+    assert [(call.chat_id, call.message_id) for call in deleted] == [(OWNER_ID, list_id)]
+    groups = _of(fresh, SendMediaGroup)
+    assert len(groups) == 1
+    assert groups[0].chat_id == OWNER_ID
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    card = format_moderation_review(stored)
+    assert [item.media for item in groups[0].media] == ["file-1", "file-2", "file-3"]
+    assert groups[0].media[0].caption == card
+    assert groups[0].media[0].parse_mode == "HTML"
+    assert [item.caption for item in groups[0].media[1:]] == [None, None]
+    buttons = [call for call in _of(fresh, SendMessage) if call.chat_id == OWNER_ID]
+    assert len(buttons) == 1
+    assert buttons[0].text == _ALBUM_BUTTONS
+    assert _callbacks(buttons[0].reply_markup) == _callbacks(
+        review_moderation_kb(review_id, back_to_orders=True)
+    )
+    _back_button(buttons[0].reply_markup)
+    anchor_id = _delivery_id(flow.api, buttons[0])
+    frames = _media_ids(flow.api, groups[0])
+    assert len(frames) == 3
+    assert _REVIEW_ALBUMS == {(OWNER_ID, anchor_id): frames}
+
+
+async def test_processed_review_from_orders_alerts_and_refreshes(flow, monkeypatch):
+    """Кнопка отзыва, который уже не pending, даёт алерт и заново рисует список заявок."""
+    await _orders_env(flow.session, monkeypatch)
+    gone = await _pending_review(
+        flow.session,
+        601,
+        "Первый",
+        5,
+        "уже решили",
+        ["file-gone"],
+        _REVIEW_OLD,
+    )
+    kept = await _pending_review(
+        flow.session,
+        602,
+        "Второй",
+        4,
+        "ещё ждёт",
+        ["file-keep"],
+        _REVIEW_NEW,
+    )
+    order = await _waiting_order(flow.session, _ORDER_AT)
+    gone_id = gone.id
+    kept_id = kept.id
+    order_id = order.id
+    flow.session.expire_all()
+    owner = _owner()
+    opened = await _open_orders(flow, owner)
+    assert _targets(opened.reply_markup) == [
+        ("rev", "open", gone_id),
+        ("rev", "open", kept_id),
+        ("shp", "uo_open", order_id),
+    ]
+    assert opened.text == "Заявок: 1, отзывов: 2. Старые сверху."
+    assert await ReviewRepository(flow.session).moderate(gone_id, "approved", OWNER_ID) is not None
+    flow.session.expire_all()
+    before = len(flow.api.calls)
+
+    await flow.click(
+        owner,
+        ReviewCB(action="open", item_id=gone_id).pack(),
+        _sent_text(owner, opened, flow.api),
+    )
+
+    fresh = flow.api.calls[before:]
+    answers = _of(fresh, AnswerCallbackQuery)
+    assert len(answers) == 1
+    assert answers[0].text == _ALREADY
+    assert answers[0].show_alert is True
+    assert _of(fresh, (SendPhoto, SendMediaGroup, SendMessage, DeleteMessage)) == []
+    edits = _of(fresh, EditMessageText)
+    assert len(edits) == 1
+    assert edits[0].chat_id == OWNER_ID
+    assert edits[0].message_id == _delivery_id(flow.api, opened)
+    assert edits[0].text == "Заявок: 1, отзывов: 1. Старые сверху."
+    pending = await ReviewRepository(flow.session).list_pending()
+    views = await OrdersRepository(flow.session).waiting()
+    assert [item.id for item in pending] == [kept_id]
+    assert _callbacks(edits[0].reply_markup) == _callbacks(
+        orders_list_keyboard(views, pending_reviews=pending)
+    )
+    assert _targets(edits[0].reply_markup) == [
+        ("rev", "open", kept_id),
+        ("shp", "uo_open", order_id),
+    ]
+    stored = await ReviewRepository(flow.session).get_by_id(gone_id)
+    assert stored is not None
+    assert stored.status == "approved"
+
+
+async def test_back_from_review_returns_to_updated_orders(flow, monkeypatch):
+    """«« Заявки» с карточки одного фото возвращает свежий список, без этого отзыва."""
+    await _orders_env(flow.session, monkeypatch)
+    review = await _pending_review(
+        flow.session,
+        BUYER_ID,
+        "Максим",
+        5,
+        "Отличная клюшка",
+        ["file-stick"],
+        _REVIEW_OLD,
+    )
+    order = await _waiting_order(flow.session, _ORDER_AT)
+    review_id = review.id
+    order_id = order.id
+    flow.session.expire_all()
+    owner = _owner()
+    opened = await _open_orders(flow, owner)
+    before_open = len(flow.api.calls)
+    await flow.click(
+        owner,
+        ReviewCB(action="open", item_id=review_id).pack(),
+        _sent_text(owner, opened, flow.api),
+    )
+    photo = _of(flow.api.calls[before_open:], SendPhoto)[-1]
+    card = _photo_card(
+        OWNER_ID,
+        owner,
+        photo.caption or "",
+        photo.photo if isinstance(photo.photo, str) else "file-stick",
+        _delivery_id(flow.api, photo),
+        photo.reply_markup,
+    )
+    assert await ReviewRepository(flow.session).moderate(review_id, "approved", OWNER_ID) is not None
+    flow.session.expire_all()
+    before = len(flow.api.calls)
+
+    await flow.click(owner, _back_button(photo.reply_markup).callback_data, card)
+
+    fresh = flow.api.calls[before:]
+    kinds = [type(call) for call in fresh]
+    assert kinds.index(AnswerCallbackQuery) < kinds.index(DeleteMessage)
+    assert kinds.index(DeleteMessage) < kinds.index(SendMessage)
+    answers = _of(fresh, AnswerCallbackQuery)
+    assert len(answers) == 1
+    assert not answers[0].text
+    assert not answers[0].show_alert
+    deleted = _of(fresh, DeleteMessage)
+    assert [(call.chat_id, call.message_id) for call in deleted] == [(OWNER_ID, card.message_id)]
+    assert _of(fresh, DeleteMessages) == []
+    sent = _of(fresh, SendMessage)
+    assert len(sent) == 1
+    assert sent[0].chat_id == OWNER_ID
+    assert sent[0].text == "Заявок: 1. Старые сверху."
+    views = await OrdersRepository(flow.session).waiting()
+    assert _callbacks(sent[0].reply_markup) == _callbacks(orders_list_keyboard(views))
+    assert _targets(sent[0].reply_markup) == [("shp", "uo_open", order_id)]
+    assert _REVIEW_ALBUMS == {}
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    assert stored.status == "approved"
+
+
+async def test_back_from_review_album_drops_frames(flow, monkeypatch):
+    """«« Заявки» с альбома стирает кадры и подменяет сообщение с кнопками свежим списком."""
+    await _orders_env(flow.session, monkeypatch)
+    review = await _pending_review(
+        flow.session,
+        BUYER_ID,
+        "Максим",
+        5,
+        "Три фото",
+        ["file-1", "file-2", "file-3"],
+        _REVIEW_OLD,
+    )
+    order = await _waiting_order(flow.session, _ORDER_AT, stick_id=22)
+    review_id = review.id
+    order_id = order.id
+    flow.session.expire_all()
+    owner = _owner()
+    opened = await _open_orders(flow, owner)
+    before_open = len(flow.api.calls)
+    await flow.click(
+        owner,
+        ReviewCB(action="open", item_id=review_id).pack(),
+        _sent_text(owner, opened, flow.api),
+    )
+    opened_calls = flow.api.calls[before_open:]
+    group = _of(opened_calls, SendMediaGroup)[-1]
+    buttons = _of(opened_calls, SendMessage)[-1]
+    anchor_id = _delivery_id(flow.api, buttons)
+    frames = list(_REVIEW_ALBUMS[(OWNER_ID, anchor_id)])
+    assert frames == _media_ids(flow.api, group)
+    assert buttons.text == _ALBUM_BUTTONS
+    card = _text_card(OWNER_ID, owner, buttons.text, anchor_id, buttons.reply_markup)
+    assert await ReviewRepository(flow.session).moderate(review_id, "approved", ADMIN_ID) is not None
+    flow.session.expire_all()
+    before = len(flow.api.calls)
+
+    await flow.click(owner, _back_button(buttons.reply_markup).callback_data, card)
+
+    fresh = flow.api.calls[before:]
+    kinds = [type(call) for call in fresh]
+    assert kinds.index(AnswerCallbackQuery) < kinds.index(DeleteMessages)
+    assert kinds.index(DeleteMessages) < kinds.index(EditMessageText)
+    answers = _of(fresh, AnswerCallbackQuery)
+    assert len(answers) == 1
+    assert not answers[0].show_alert
+    dropped = _of(fresh, DeleteMessages)
+    assert len(dropped) == 1
+    assert dropped[0].chat_id == OWNER_ID
+    assert list(dropped[0].message_ids) == frames
+    assert _of(fresh, DeleteMessage) == []
+    assert _of(fresh, SendMessage) == []
+    edits = _of(fresh, EditMessageText)
+    assert len(edits) == 1
+    assert edits[0].chat_id == OWNER_ID
+    assert edits[0].message_id == anchor_id
+    assert edits[0].text == "Заявок: 1. Старые сверху."
+    views = await OrdersRepository(flow.session).waiting()
+    assert _callbacks(edits[0].reply_markup) == _callbacks(orders_list_keyboard(views))
+    assert _targets(edits[0].reply_markup) == [("shp", "uo_open", order_id)]
+    assert _REVIEW_ALBUMS == {}
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    assert stored.status == "approved"
