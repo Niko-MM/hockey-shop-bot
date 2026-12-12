@@ -8,6 +8,10 @@ stats (item_id = 7 | 30 | 0) — период статистики; 0 — всё
 adm_del (item_id = telegram_id), adm_add — админы;
 sheet (extra = sticks | gear | accessories) — лист импорта;
 apply — применить импорт;
+imp_list — последние импорты, «Отменить импорт»;
+imp_pick (item_id = id записи) — карточка импорта перед откатом;
+imp_yes (item_id = id записи) — подтвердить откат;
+noop — уже отменённый импорт, нажатие ничего не делает;
 cat (item_id = id категории) — карточка категории;
 cat_hide, cat_show — видимость категории;
 cat_zero — спросить обнуление, cat_zero_ok — обнулить (item_id = id категории);
@@ -21,10 +25,13 @@ photo_clear — очистить все фото (extra = value_id, 0 — общ
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime, timezone
 
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from config import settings
+from db.shop_models import ImportHistory
 from keyboards.callbacks import OwnerCB
 from repositories.catalog_admin import CategoryCard, CategoryView, ColorView, ModelView
 
@@ -104,13 +111,17 @@ def admins_keyboard(rows: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:
 
 
 def import_sections_keyboard() -> InlineKeyboardMarkup:
-    """Выбор листа. Ключ листа лежит в OwnerCB.extra."""
+    """Выбор листа и откат импорта. Ключ листа лежит в OwnerCB.extra."""
     builder = InlineKeyboardBuilder()
     for key, title in _SHEETS:
         builder.button(
             text=title,
             callback_data=OwnerCB(action="sheet", extra=key).pack(),
         )
+    builder.button(
+        text="↩️ Отменить импорт",
+        callback_data=OwnerCB(action="imp_list").pack(),
+    )
     _back(builder)
     builder.adjust(1)
     return builder.as_markup()
@@ -122,6 +133,53 @@ def import_confirm_keyboard() -> InlineKeyboardMarkup:
     builder.button(text="Применить", callback_data=OwnerCB(action="apply").pack())
     builder.button(text="Отмена", callback_data=OwnerCB(action="menu").pack())
     builder.adjust(2)
+    return builder.as_markup()
+
+
+def _import_stamp(value: datetime) -> str:
+    """Наивное время из базы — UTC. На кнопке — settings.tz, «ДД.MM ЧЧ:ММ»."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(settings.tz).strftime("%d.%m %H:%M")
+
+
+def _history_button(row: ImportHistory) -> tuple[str, str]:
+    """Подпись и колбэк одной строки истории. Отменённый импорт повторно не откатывается."""
+    when = _import_stamp(row.created_at)
+    if row.reverted_at is not None:
+        return (
+            _clip(f"✅ Отменён · {when} · {row.sheet_name}"),
+            OwnerCB(action="noop", item_id=row.id).pack(),
+        )
+    return (
+        _clip(f"↩️ {when} · {row.sheet_name} ({row.summary})"),
+        OwnerCB(action="imp_pick", item_id=row.id).pack(),
+    )
+
+
+def import_history_keyboard(rows: Sequence[ImportHistory]) -> InlineKeyboardMarkup:
+    """До пяти последних импортов. «Назад» возвращает в меню «Импорт»."""
+    builder = InlineKeyboardBuilder()
+    for row in rows:
+        label, data = _history_button(row)
+        builder.button(text=label, callback_data=data)
+    builder.button(text="⬅️ Назад", callback_data=OwnerCB(action="import").pack())
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def import_revert_keyboard(history_id: int) -> InlineKeyboardMarkup:
+    """«Да, отменить импорт» откатывает запись, «Назад» возвращает к списку."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✅ Да, отменить импорт",
+        callback_data=OwnerCB(action="imp_yes", item_id=history_id).pack(),
+    )
+    builder.button(
+        text="❌ Назад",
+        callback_data=OwnerCB(action="imp_list").pack(),
+    )
+    builder.adjust(1)
     return builder.as_markup()
 
 

@@ -1,6 +1,7 @@
 """Кабинет владельца: админы, импорт каталога, категории, фото моделей и статистика."""
 
 import asyncio
+from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -17,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.shop_models import Brand, Category, ProductModel, ShopAdmin, ShopCity
+from db.shop_models import Brand, Category, ImportHistory, ProductModel, ShopAdmin, ShopCity
 from keyboards.callbacks import OwnerCB
 from keyboards.menu import BTN_CABINET
 from keyboards.owner import (
@@ -28,6 +29,8 @@ from keyboards.owner import (
     category_delete_keyboard,
     category_reset_keyboard,
     import_confirm_keyboard,
+    import_history_keyboard,
+    import_revert_keyboard,
     import_sections_keyboard,
     photo_actions_keyboard,
     photo_categories_keyboard,
@@ -46,6 +49,7 @@ from repositories.catalog_admin import (
 )
 from repositories.catalog_writer import CatalogWriter
 from repositories.stats import StatsRepository, format_stats
+from services.import_history import ImportHistoryService
 from services.import_schema import AccessoriesSchema, GearSchema, SticksSchema
 from services.sheet_import import ImportPreview, SheetImporter
 from states.owner import AddAdmin, AttachPhoto, SheetImport
@@ -185,6 +189,52 @@ def _import_report(title: str, preview: ImportPreview, *, applied: bool) -> str:
     if len(text) <= 4000:
         return text
     return text[:3999] + "…"
+
+
+def _format_import_time(value: datetime) -> str:
+    """Наивное время из базы — UTC. На экране — settings.tz, «ДД.MM ЧЧ:ММ»."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(settings.tz).strftime("%d.%m %H:%M")
+
+
+def _import_history_text(rows: list[ImportHistory]) -> str:
+    """Кто и когда применил каждый из последних импортов."""
+    lines = ["Последние импорты", ""]
+    for row in rows:
+        when = _format_import_time(row.created_at)
+        status = " · ✅ Отменён" if row.reverted_at is not None else ""
+        lines.append(f"{when} · {row.sheet_name}{status}")
+        lines.append(f"Применил: {row.applied_by}")
+        if row.summary:
+            lines.append(row.summary)
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _import_revert_text(row: ImportHistory) -> str:
+    """Карточка перед откатом: время, лист, автор, сводка и предупреждение о бронях."""
+    summary = row.summary or "—"
+    return "\n".join(
+        (
+            _format_import_time(row.created_at),
+            f"Лист: {row.sheet_name}",
+            f"Применил: {row.applied_by}",
+            f"Сводка: {summary}",
+            "",
+            "Активные и ожидающие брони останутся нетронутыми.",
+        )
+    )
+
+
+def _revert_done_text(restored_batches: int, protected_reservations: int) -> str:
+    lines = [
+        "Импорт отменён.",
+        f"Партий восстановлено: {restored_batches}",
+    ]
+    if protected_reservations > 0:
+        lines.append(f"Живых броней защищено: {protected_reservations}")
+    return "\n".join(lines)
 
 
 async def _show_text(
@@ -674,7 +724,8 @@ async def apply_sheet(
         return
     await callback.answer()
     schema_cls, _gid_attr, title = _SECTIONS[section]
-    result = await SheetImporter(schema_cls(gid), CatalogWriter(session, city)).apply(csv_text)
+    importer = SheetImporter(schema_cls(gid), CatalogWriter(session, city))
+    result = await importer.apply(csv_text, applied_by=callback.from_user.id)
     await state.clear()
     message = callback.message
     if not isinstance(message, Message):
@@ -686,6 +737,77 @@ async def apply_sheet(
 @router.callback_query(OwnerCB.filter(F.action == "apply"))
 async def apply_without_preview(callback: CallbackQuery) -> None:
     await callback.answer("Сначала посмотри превью листа.", show_alert=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "imp_list"))
+async def open_import_history(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    rows = await ImportHistoryService(session).list_recent(limit=5)
+    if not rows:
+        await _show_text(
+            message,
+            "История импортов пуста.",
+            import_history_keyboard(rows),
+            edit=True,
+        )
+        return
+    await _show_text(message, _import_history_text(rows), import_history_keyboard(rows), edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "imp_pick"))
+async def preview_import_revert(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    session: AsyncSession,
+) -> None:
+    row = await ImportHistoryService(session).get_by_id(callback_data.item_id)
+    if row is None or row.reverted_at is not None:
+        await callback.answer("Импорт уже отменён или не найден", show_alert=True)
+        return
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    await _show_text(
+        message,
+        _import_revert_text(row),
+        import_revert_keyboard(row.id),
+        edit=True,
+    )
+
+
+@router.callback_query(OwnerCB.filter(F.action == "imp_yes"))
+async def revert_import_history(
+    callback: CallbackQuery,
+    callback_data: OwnerCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    try:
+        result = await ImportHistoryService(session).revert_import(callback_data.item_id)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await state.clear()
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    text = _revert_done_text(result["restored_batches"], result["protected_reservations"])
+    await _show_text(message, text, import_sections_keyboard(), edit=True)
+
+
+@router.callback_query(OwnerCB.filter(F.action == "noop"))
+async def owner_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
 
 
 @router.callback_query(OwnerCB.filter(F.action == "categories"))
