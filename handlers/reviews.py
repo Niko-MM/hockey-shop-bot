@@ -1,19 +1,25 @@
-"""Отзывы покупателя: карусель опубликованных, форма нового отзыва и модерация.
+"""Отзывы покупателя: Reply-лента опубликованных, форма нового отзыва и модерация.
 
-Карусель повторяет витрину: одно фото — подпись и кнопки на нём, два и больше —
-альбом, текст с кнопками следующим сообщением. Id кадров альбома лежат в FSM
-под ключом album и стираются при листании, чтобы старые снимки не копились.
+Лента — состояние ReviewBrowse.viewing. Стрелки «‹» и «›» и «Выйти» — те же
+подписи, что у колоды б/у, поэтому хендлеры ленты висят на состоянии: колода
+б/у забирает эти тексты первой и не должна получать чужое листание, если
+роутер отзывов когда-нибудь окажется выше.
+
+Одно фото — подпись на снимке, два и больше — альбом, текст следующим
+сообщением. Id кадров, карточки и черновика лежат в FSM под ключом album
+и стираются при листании, выходе и отправке.
 
 Карточка на модерацию уходит владельцу и админам. Куда она встала, помнит
 moderation_notices: у объекта те же поля, что NoticeUpdater читает у заявки
 (chat_id, message_id, kind, body, with_buttons). Отдельной таблицы под отзывы
 в схеме нет. После рестарта список пуст — штамп тогда ставится на нажатое
-сообщение, как повторная правка карточки заявки.
+сообщение, как повторная правка карточки заявки. Автору результат не пишем.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -22,7 +28,14 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message, User
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+    ReplyKeyboardMarkup,
+    User,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -53,14 +66,16 @@ from keyboards.menu import (
     buyer_menu,
 )
 from keyboards.reviews import (
+    BTN_WRITE_REVIEW,
     ReviewCB,
     format_moderation_review,
     format_public_review,
     review_confirm_kb,
     review_moderation_kb,
+    review_photos_step_kb,
     review_rating_kb,
-    review_step_cancel_kb,
-    reviews_carousel_kb,
+    review_text_step_kb,
+    reviews_reply_kb,
 )
 from repositories.reviews import ReviewRepository
 from services.notify import StaffNotifier
@@ -68,6 +83,9 @@ from services.order_notices import NoticeUpdater
 from utils.access import IsStaff
 
 router = Router()
+logger = logging.getLogger(__name__)
+
+_Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup
 
 # Подпись к фото — не длиннее 1024, в альбоме — не больше 10. Как у StaffNotifier.
 _CAPTION_LIMIT = 1024
@@ -86,7 +104,11 @@ _EMPTY = "Опубликованных отзывов пока нет."
 _ASK_RATING = "Оцени от 1 до 5."
 _ASK_PHOTOS = "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
 _NEED_PHOTO = "Без фото отзыв не отправить. Пришли хотя бы одно фото."
-_ASK_TEXT = f"Напиши текст отзыва, до {_TEXT_LIMIT} символов."
+_ASK_TEXT = (
+    "✍️ <b>Напишите текст отзыва</b>\n"
+    "<blockquote>Что за клюшка и чем она вам зашла — пара предложений достаточно.</blockquote>\n"
+    f"До {_TEXT_LIMIT} символов."
+)
 _TEXT_LONG = f"Слишком длинный текст. Нужно не больше {_TEXT_LIMIT} символов."
 _NEED_TEXT = "Напиши текст отзыва."
 _PENDING = "У тебя уже есть отзыв на модерации."
@@ -97,8 +119,6 @@ _CONFIRM_HINT = "Проверь отзыв и нажми «Отправить н
 _ALREADY = "Отзыв уже обработан"
 _PUBLISHED = "Отзыв опубликован"
 _DECLINED = "Отзыв отклонён"
-_AUTHOR_PUBLISHED = "🎉 Ваш отзыв опубликован и уже появился в разделе «⭐ Отзывы»!"
-_AUTHOR_REJECTED = "К сожалению, ваш отзыв не прошёл модерацию."
 
 # Кнопки меню не считаем текстом отзыва: их забирают свои хендлеры.
 _MENU_TEXTS = frozenset(
@@ -115,6 +135,7 @@ _MENU_TEXTS = frozenset(
         BTN_ACCESSORIES,
         BTN_REPAIRED,
         BTN_REVIEWS,
+        BTN_WRITE_REVIEW,
         BTN_KIND_PLAYER,
         BTN_KIND_GOALIE,
         BTN_GRIP_LEFT,
@@ -131,6 +152,12 @@ _MENU_TEXTS = frozenset(
 _album_lock = asyncio.Lock()
 # review_id → карточки, которые уже лежат у персонала. Живут, пока запущен процесс.
 _NOTICES: dict[int, list[ModerationNotice]] = {}
+
+
+class ReviewBrowse(StatesGroup):
+    """Лента опубликованных. Стрелки «‹» и «›» слушаем только здесь."""
+
+    viewing = State()
 
 
 class ReviewForm(StatesGroup):
@@ -304,13 +331,13 @@ async def _buyer_menu(bot: Bot, chat_id: int | None) -> None:
 async def _publish(
     message: Message,
     text: str,
-    markup: InlineKeyboardMarkup,
+    markup: _Markup,
     file_ids: list[str],
 ) -> list[int]:
-    """Новая карточка. Возвращает id кадров, которые надо стереть при листании.
+    """Новая карточка. Возвращает id сообщений, которые надо стереть при уходе.
 
-    Одно фото, и текст влезает в подпись — кнопки на фото, как карточка витрины.
-    Иначе альбом (или одиночный снимок без подписи) и текст с кнопками следом:
+    Одно фото, и текст влезает в подпись — клавиатура на фото.
+    Иначе альбом (или одиночный снимок без подписи) и текст с клавиатурой следом:
     у альбома нет своей клавиатуры. Битый file_id не роняет экран — остаётся текст.
     """
     body = _message_text(text)
@@ -321,21 +348,22 @@ async def _publish(
                 [InputMediaPhoto(media=file_id) for file_id in file_ids],
             )
         except TelegramBadRequest:
-            await message.answer(body, reply_markup=markup, parse_mode="HTML")
-            return []
-        await message.answer(body, reply_markup=markup, parse_mode="HTML")
-        return [item.message_id for item in sent]
+            sent_text = await message.answer(body, reply_markup=markup, parse_mode="HTML")
+            return [sent_text.message_id]
+        follow = await message.answer(body, reply_markup=markup, parse_mode="HTML")
+        return [item.message_id for item in sent] + [follow.message_id]
     if len(file_ids) == 1 and len(text) <= _CAPTION_LIMIT:
         try:
-            await message.answer_photo(
+            sent = await message.answer_photo(
                 file_ids[0],
                 caption=text,
                 reply_markup=markup,
                 parse_mode="HTML",
             )
         except TelegramBadRequest:
-            await message.answer(body, reply_markup=markup, parse_mode="HTML")
-        return []
+            sent_text = await message.answer(body, reply_markup=markup, parse_mode="HTML")
+            return [sent_text.message_id]
+        return [sent.message_id]
     album: list[int] = []
     if len(file_ids) == 1:
         try:
@@ -343,7 +371,8 @@ async def _publish(
             album = [sent.message_id]
         except TelegramBadRequest:
             album = []
-    await message.answer(body, reply_markup=markup, parse_mode="HTML")
+    sent_text = await message.answer(body, reply_markup=markup, parse_mode="HTML")
+    album.append(sent_text.message_id)
     return album
 
 
@@ -411,19 +440,25 @@ async def _show_card(
     target: Message | CallbackQuery,
     state: FSMContext,
     text: str,
-    markup: InlineKeyboardMarkup,
+    markup: _Markup,
     photos: list[str],
 ) -> None:
-    """Первый экран — новые сообщения. Листание правит карточку и стирает старый альбом."""
+    """Первый экран и Reply-лента — новые сообщения. Старый альбом стирается.
+
+    Правка на месте остаётся только у инлайн-карточки: у Reply-клавиатуры
+    нет edit_caption.
+    """
     file_ids = photos[:_ALBUM_LIMIT]
-    if isinstance(target, Message):
+    message = target if isinstance(target, Message) else target.message
+    if not isinstance(message, Message):
+        return
+    if isinstance(target, Message) or isinstance(markup, ReplyKeyboardMarkup):
         data = await state.get_data()
-        await _delete_album(target.bot, target.chat.id, data)
-        album = await _publish(target, text, markup, file_ids)
+        await _delete_album(message.bot, message.chat.id, data)
+        album = await _publish(message, text, markup, file_ids)
         await state.update_data(album=album)
         return
-    message = target.message
-    if not isinstance(message, Message):
+    if not isinstance(markup, InlineKeyboardMarkup):
         return
     data = await state.get_data()
     previous = _album_ids(data)
@@ -450,7 +485,7 @@ async def _show_page(
     if total is None:
         total = await repo.count_approved()
     if total <= 0:
-        await _show_card(target, state, _EMPTY, reviews_carousel_kb(0, 0), [])
+        await _show_card(target, state, _EMPTY, reviews_reply_kb(has_arrows=False), [])
         await state.update_data(review_page=0, review_total=0)
         return
     if page < 0:
@@ -459,15 +494,15 @@ async def _show_page(
         page = total - 1
     review = await repo.get_approved_by_offset(page)
     if review is None:
-        await _show_card(target, state, _EMPTY, reviews_carousel_kb(0, 0), [])
+        await _show_card(target, state, _EMPTY, reviews_reply_kb(has_arrows=False), [])
         await state.update_data(review_page=0, review_total=0)
         return
     photos = [photo.file_id for photo in review.photos][:_ALBUM_LIMIT]
     await _show_card(
         target,
         state,
-        format_public_review(review),
-        reviews_carousel_kb(page, total),
+        format_public_review(review, page=page, total=total),
+        reviews_reply_kb(has_arrows=total > 1),
         photos,
     )
     await state.update_data(review_page=page, review_total=total)
@@ -567,7 +602,8 @@ async def _notify_staff(
 ) -> None:
     """Та же рассылка, что у заявки: владельцы из настроек, затем админы.
 
-    Кто не нажал /start — TelegramForbiddenError, его пропускаем.
+    Недоступный чат одного получателя — TelegramForbiddenError или
+    TelegramBadRequest («chat not found») — пишем в лог и идём дальше.
     В список для NoticeUpdater попадает только доставленное сообщение с кнопками.
     """
     text = format_moderation_review(review, username=username)
@@ -576,18 +612,134 @@ async def _notify_staff(
     for chat_id in await StaffNotifier(bot, session).recipients():
         try:
             message_id, kind, body = await _send_moderation(bot, chat_id, text, markup, file_ids)
-        except TelegramForbiddenError:
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            logger.warning(
+                "Не доставлено уведомление об отзыве %s в чат %s: %s",
+                review.id,
+                chat_id,
+                exc,
+            )
             continue
         _remember_notice(review.id, chat_id, message_id, kind, body)
+
+
+async def _remember_service(state: FSMContext, message_id: int) -> None:
+    """Черновик и карточка ленты. Один и тот же id второй раз не кладём."""
+    data = await state.get_data()
+    ids = _album_ids(data)
+    if message_id not in ids:
+        ids.append(message_id)
+    await state.update_data(album=ids)
+
+
+async def _confirm_kb(state: FSMContext) -> InlineKeyboardMarkup:
+    photos = _photo_ids(await state.get_data())
+    return review_confirm_kb(can_add_more_photos=len(photos) < _ALBUM_LIMIT)
+
+
+async def _edit_or_send(
+    message: Message,
+    state: FSMContext,
+    text: str,
+    markup: InlineKeyboardMarkup,
+    *,
+    html: bool = False,
+) -> None:
+    """Правит шаг формы. Если сообщение уже нельзя править — шлёт новое и запоминает его."""
+    kwargs: dict[str, object] = {"reply_markup": markup}
+    if html:
+        kwargs["parse_mode"] = "HTML"
+    try:
+        await message.edit_text(text, **kwargs)
+    except TelegramBadRequest:
+        sent = await message.answer(text, **kwargs)
+        await _remember_service(state, sent.message_id)
 
 
 async def _ask_review_text(message: Message, state: FSMContext) -> None:
     photos = _photo_ids(await state.get_data())
     if not photos:
-        await message.answer(_NEED_PHOTO, reply_markup=review_step_cancel_kb())
+        sent = await message.answer(
+            _NEED_PHOTO,
+            reply_markup=review_photos_step_kb(can_finish_add=False),
+        )
+        await _remember_service(state, sent.message_id)
         return
+    await state.update_data(editing_text=False)
     await state.set_state(ReviewForm.text)
-    await message.answer(_ASK_TEXT, reply_markup=review_step_cancel_kb())
+    sent = await message.answer(
+        _ASK_TEXT,
+        reply_markup=review_text_step_kb(from_preview=False),
+        parse_mode="HTML",
+    )
+    await _remember_service(state, sent.message_id)
+
+
+async def _show_preview(message: Message, state: FSMContext, user: User | None) -> None:
+    """Предпросмотр. Состояние confirm ставится до отправки карточки."""
+    data = await state.get_data()
+    payload = _form_payload(data)
+    if user is None or payload is None:
+        await _delete_album(message.bot, message.chat.id, data)
+        await state.clear()
+        await message.answer(_RESTART, reply_markup=buyer_menu())
+        return
+    rating, photos, body = payload
+    await state.update_data(adding_photos=False)
+    await state.set_state(ReviewForm.confirm)
+    preview = SimpleNamespace(
+        rating=rating,
+        author_name=_author_name(user),
+        text=body,
+        created_at=datetime.now(timezone.utc),
+    )
+    await _show_card(
+        message,
+        state,
+        format_public_review(preview),
+        review_confirm_kb(can_add_more_photos=len(photos) < _ALBUM_LIMIT),
+        photos,
+    )
+
+
+async def _finish_photos(message: Message, state: FSMContext) -> None:
+    """После пачки фото: докидывание сразу открывает предпросмотр, первый набор — шаг текста."""
+    data = await state.get_data()
+    if data.get("adding_photos"):
+        await _show_preview(message, state, message.from_user)
+        return
+    await _ask_review_text(message, state)
+
+
+def _merge_photos(existing: list[str], file_id: str) -> list[str]:
+    photos = list(existing)
+    if file_id and file_id not in photos and len(photos) < _ALBUM_LIMIT:
+        photos.append(file_id)
+    return photos
+
+
+def _saved_page(data: dict) -> tuple[int, int]:
+    page = data.get("review_page")
+    total = data.get("review_total")
+    page_n = page if isinstance(page, int) and page >= 0 else 0
+    total_n = total if isinstance(total, int) and total >= 0 else 0
+    return page_n, total_n
+
+
+async def _start_review_form(
+    bot: Bot,
+    chat_id: int | None,
+    state: FSMContext,
+    data: dict,
+) -> None:
+    if isinstance(chat_id, int):
+        await _delete_album(bot, chat_id, data)
+    await state.set_state(ReviewForm.rating)
+    await state.set_data({})
+    if not isinstance(chat_id, int):
+        return
+    sent = await bot.send_message(chat_id, _ASK_RATING, reply_markup=review_rating_kb())
+    await _remember_service(state, sent.message_id)
 
 
 async def _still_collecting(state: FSMContext, group_id: str) -> bool:
@@ -610,7 +762,8 @@ async def _remind_photo(
         return
     if group_id:
         await state.update_data(reminded_group=group_id)
-    await message.answer(text, reply_markup=markup)
+    sent = await message.answer(text, reply_markup=markup)
+    await _remember_service(state, sent.message_id)
 
 
 @router.callback_query(ReviewCB.filter(F.action == "home"), StateFilter("*"))
@@ -650,15 +803,61 @@ async def review_page(
         await callback.answer()
         return
     await callback.answer()
+    await state.set_state(ReviewBrowse.viewing)
     await _show_page(callback, state, session, page, total)
 
 
 @router.message(F.text == BTN_REVIEWS)
 async def open_reviews(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    """Лента с первого опубликованного отзыва. Старые кадры и черновик стираются."""
+    data = await state.get_data()
+    await _delete_album(message.bot, message.chat.id, data)
+    await state.set_state(ReviewBrowse.viewing)
+    await state.set_data({})
+    await _show_page(message, state, session, 0)
+
+
+@router.message(ReviewBrowse.viewing, F.text == BTN_DECK_PREV)
+async def review_prev(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    """«‹» только в ленте отзывов: в колоде б/у тот же текст листает клюшки."""
+    page, total = _saved_page(await state.get_data())
+    if page <= 0 or total <= 0:
+        return
+    await _show_page(message, state, session, page - 1, total)
+
+
+@router.message(ReviewBrowse.viewing, F.text == BTN_DECK_NEXT)
+async def review_next(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    """«›» только в ленте отзывов и без перехода с последней страницы на первую."""
+    page, total = _saved_page(await state.get_data())
+    if total <= 1 or page >= total - 1:
+        return
+    await _show_page(message, state, session, page + 1, total)
+
+
+@router.message(StateFilter(ReviewBrowse, ReviewForm), F.text == BTN_DECK_EXIT)
+async def review_exit(message: Message, state: FSMContext) -> None:
+    """«Выйти» из ленты и с любого шага черновика. Вне этих состояний кнопку не забираем."""
     data = await state.get_data()
     await _delete_album(message.bot, message.chat.id, data)
     await state.clear()
-    await _show_page(message, state, session, 0)
+    await _buyer_menu(message.bot, message.chat.id)
+
+
+@router.message(ReviewBrowse.viewing, F.text == BTN_WRITE_REVIEW)
+async def review_write_button(
+    message: Message,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    """«Оставить отзыв» с Reply-клавиатуры ленты. Повторный pending остаётся в ленте."""
+    user = message.from_user
+    if user is None:
+        return
+    if await ReviewRepository(session).has_pending(user.id):
+        await message.answer(_PENDING)
+        return
+    await _start_review_form(message.bot, message.chat.id, state, await state.get_data())
 
 
 @router.callback_query(ReviewCB.filter(F.action.in_({"write", "create"})))
@@ -667,7 +866,7 @@ async def review_write(
     state: FSMContext,
     session: AsyncSession,
 ) -> None:
-    """«Оставить отзыв». Клавиатура шлёт write, create оставлен на тот же вход."""
+    """Старая инлайн-кнопка «Оставить отзыв». create оставлен на тот же вход."""
     user = callback.from_user
     if user is None:
         await callback.answer()
@@ -678,13 +877,8 @@ async def review_write(
     data = await state.get_data()
     chat_id = _chat_id(callback)
     await callback.answer()
-    if chat_id is not None:
-        await _delete_album(callback.bot, chat_id, data)
+    await _start_review_form(callback.bot, chat_id, state, data)
     await _close_inline(callback.message)
-    await state.set_state(ReviewForm.rating)
-    await state.set_data({})
-    if chat_id is not None:
-        await callback.bot.send_message(chat_id, _ASK_RATING, reply_markup=review_rating_kb())
 
 
 @router.callback_query(ReviewForm.rating, ReviewCB.filter(F.action == "rate"))
@@ -696,19 +890,23 @@ async def pick_rating(
     if not 1 <= callback_data.item_id <= 5:
         await callback.answer()
         return
-    await state.update_data(rating=callback_data.item_id, photo_file_ids=[], group_id=None)
+    await state.update_data(
+        rating=callback_data.item_id,
+        photo_file_ids=[],
+        group_id=None,
+        adding_photos=False,
+    )
     await state.set_state(ReviewForm.photos)
     await callback.answer()
+    markup = review_photos_step_kb(can_finish_add=False)
     message = callback.message
     if isinstance(message, Message):
-        try:
-            await message.edit_text(_ASK_PHOTOS, reply_markup=review_step_cancel_kb())
-        except TelegramBadRequest:
-            await message.answer(_ASK_PHOTOS, reply_markup=review_step_cancel_kb())
+        await _edit_or_send(message, state, _ASK_PHOTOS, markup)
         return
     chat_id = _chat_id(callback)
     if chat_id is not None:
-        await callback.bot.send_message(chat_id, _ASK_PHOTOS, reply_markup=review_step_cancel_kb())
+        sent = await callback.bot.send_message(chat_id, _ASK_PHOTOS, reply_markup=markup)
+        await _remember_service(state, sent.message_id)
 
 
 @router.message(ReviewForm.rating, F.text, ~F.text.in_(_MENU_TEXTS), ~F.text.startswith("/"))
@@ -716,70 +914,140 @@ async def rating_needs_button(message: Message) -> None:
     await message.answer(_RATING_BUTTON, reply_markup=review_rating_kb())
 
 
+@router.callback_query(ReviewForm.photos, ReviewCB.filter(F.action == "back_rating"))
+async def review_back_rating(callback: CallbackQuery, state: FSMContext) -> None:
+    """Со шага фото назад к оценке."""
+    await state.set_state(ReviewForm.rating)
+    await state.update_data(adding_photos=False, group_id=None)
+    await callback.answer()
+    message = callback.message
+    if isinstance(message, Message):
+        await _edit_or_send(message, state, _ASK_RATING, review_rating_kb())
+        return
+    chat_id = _chat_id(callback)
+    if chat_id is not None:
+        sent = await callback.bot.send_message(chat_id, _ASK_RATING, reply_markup=review_rating_kb())
+        await _remember_service(state, sent.message_id)
+
+
+@router.callback_query(ReviewForm.text, ReviewCB.filter(F.action == "back_photos"))
+async def review_back_photos(callback: CallbackQuery, state: FSMContext) -> None:
+    """Со шага текста назад к фото. Уже присланные снимки не стираем."""
+    await state.set_state(ReviewForm.photos)
+    await state.update_data(adding_photos=False, group_id=None)
+    await callback.answer()
+    markup = review_photos_step_kb(can_finish_add=False)
+    message = callback.message
+    if isinstance(message, Message):
+        await _edit_or_send(message, state, _ASK_PHOTOS, markup)
+        return
+    chat_id = _chat_id(callback)
+    if chat_id is not None:
+        sent = await callback.bot.send_message(chat_id, _ASK_PHOTOS, reply_markup=markup)
+        await _remember_service(state, sent.message_id)
+
+
+@router.callback_query(
+    StateFilter(ReviewForm.photos, ReviewForm.text),
+    ReviewCB.filter(F.action == "to_preview"),
+)
+async def review_to_preview(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Готово» при докидывании фото и «Назад к предпросмотру» при правке текста."""
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    data = await state.get_data()
+    if not _photo_ids(data):
+        sent = await message.answer(
+            _NEED_PHOTO,
+            reply_markup=review_photos_step_kb(can_finish_add=False),
+        )
+        await _remember_service(state, sent.message_id)
+        return
+    if _form_payload(data) is None:
+        await state.update_data(adding_photos=False)
+        await _ask_review_text(message, state)
+        return
+    await _show_preview(message, state, callback.from_user)
+
+
 @router.message(ReviewForm.photos, F.photo)
 async def take_review_photo(message: Message, state: FSMContext) -> None:
-    """Один снимок уходит в текст сразу. Альбом копится и спрашивает текст один раз."""
+    """Один снимок закрывает шаг сразу. Альбом копится и продолжает сценарий один раз.
+
+    adding_photos дописывает file_id к уже загруженным, иначе список заменяется.
+    Суммарно не больше 10. Докидывание открывает предпросмотр, первый набор — текст.
+    """
     photo = message.photo[-1]
     file_id = photo.file_id
     group_id = message.media_group_id
     if group_id is None:
-        await state.update_data(photo_file_ids=[file_id], group_id=None)
-        await _ask_review_text(message, state)
+        data = await state.get_data()
+        base = _photo_ids(data) if data.get("adding_photos") else []
+        await state.update_data(photo_file_ids=_merge_photos(base, file_id), group_id=None)
+        await _finish_photos(message, state)
         return
     async with _album_lock:
         data = await state.get_data()
         seen = data.get("group_id") == group_id
-        photos: list[str] = _photo_ids(data) if seen else []
-        if file_id not in photos and len(photos) < _ALBUM_LIMIT:
-            photos.append(file_id)
-        await state.update_data(photo_file_ids=photos, group_id=group_id)
+        adding = bool(data.get("adding_photos"))
+        base = _photo_ids(data) if seen or adding else []
+        await state.update_data(
+            photo_file_ids=_merge_photos(base, file_id),
+            group_id=group_id,
+        )
     if seen:
         return
     await asyncio.sleep(_ALBUM_WAIT)
     if not await _still_collecting(state, group_id):
         return
-    await _ask_review_text(message, state)
+    await _finish_photos(message, state)
 
 
 @router.message(ReviewForm.photos, F.text, ~F.text.in_(_MENU_TEXTS), ~F.text.startswith("/"))
-async def photos_need_picture(message: Message) -> None:
-    await message.answer(_NEED_PHOTO, reply_markup=review_step_cancel_kb())
+async def photos_need_picture(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    sent = await message.answer(
+        _NEED_PHOTO,
+        reply_markup=review_photos_step_kb(can_finish_add=bool(data.get("adding_photos"))),
+    )
+    await _remember_service(state, sent.message_id)
 
 
 @router.message(ReviewForm.text, F.text, ~F.text.in_(_MENU_TEXTS), ~F.text.startswith("/"))
 async def take_review_text(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip()
+    data = await state.get_data()
+    markup = review_text_step_kb(from_preview=bool(data.get("editing_text")))
     if not raw:
-        await message.answer(_NEED_TEXT, reply_markup=review_step_cancel_kb())
+        sent = await message.answer(_NEED_TEXT, reply_markup=markup)
+        await _remember_service(state, sent.message_id)
         return
     if len(raw) > _TEXT_LIMIT:
-        await message.answer(_TEXT_LONG, reply_markup=review_step_cancel_kb())
+        sent = await message.answer(_TEXT_LONG, reply_markup=markup)
+        await _remember_service(state, sent.message_id)
         return
     user = message.from_user
-    data = await state.get_data()
-    rating = data.get("rating")
-    photos = _photo_ids(data)
-    if user is None or not isinstance(rating, int) or not photos:
+    if user is None or not isinstance(data.get("rating"), int) or not _photo_ids(data):
+        await _delete_album(message.bot, message.chat.id, data)
         await state.clear()
         await message.answer(_RESTART, reply_markup=buyer_menu())
         return
-    await state.update_data(text=raw)
-    # Состояние подтверждения — до превью. Кнопка «Отправить» может прийти,
-    # пока Telegram ещё принимает сообщение с карточкой: изоляции событий нет.
-    await state.set_state(ReviewForm.confirm)
-    preview = SimpleNamespace(
-        rating=rating,
-        author_name=_author_name(user),
-        text=raw,
-        created_at=datetime.now(timezone.utc),
-    )
-    await _show_card(message, state, format_public_review(preview), review_confirm_kb(), photos)
+    await state.update_data(text=raw, editing_text=False)
+    await _show_preview(message, state, user)
 
 
 @router.message(ReviewForm.text, F.photo)
 async def text_needs_words(message: Message, state: FSMContext) -> None:
     """Хвост альбома приходит уже после вопроса про текст — второй раз не спрашиваем."""
-    await _remind_photo(message, state, _NEED_TEXT, review_step_cancel_kb())
+    data = await state.get_data()
+    await _remind_photo(
+        message,
+        state,
+        _NEED_TEXT,
+        review_text_step_kb(from_preview=bool(data.get("editing_text"))),
+    )
 
 
 @router.callback_query(ReviewForm.confirm, ReviewCB.filter(F.action == "send"))
@@ -828,14 +1096,65 @@ async def send_review(
         return
 
 
+@router.callback_query(ReviewForm.confirm, ReviewCB.filter(F.action == "add_photos"))
+async def review_add_photos(callback: CallbackQuery, state: FSMContext) -> None:
+    """Докинуть фото с предпросмотра, пока их меньше десяти."""
+    data = await state.get_data()
+    if len(_photo_ids(data)) >= _ALBUM_LIMIT:
+        await callback.answer()
+        return
+    await state.set_state(ReviewForm.photos)
+    await state.update_data(adding_photos=True, group_id=None)
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    sent = await message.answer(
+        _ASK_PHOTOS,
+        reply_markup=review_photos_step_kb(can_finish_add=True),
+    )
+    await _remember_service(state, sent.message_id)
+
+
+@router.callback_query(ReviewForm.confirm, ReviewCB.filter(F.action == "edit_text"))
+async def review_edit_text(callback: CallbackQuery, state: FSMContext) -> None:
+    """Править текст, не сбрасывая уже приложенные фото."""
+    await state.set_state(ReviewForm.text)
+    await state.update_data(editing_text=True)
+    await callback.answer()
+    message = callback.message
+    if not isinstance(message, Message):
+        return
+    sent = await message.answer(
+        _ASK_TEXT,
+        reply_markup=review_text_step_kb(from_preview=True),
+        parse_mode="HTML",
+    )
+    await _remember_service(state, sent.message_id)
+
+
+@router.callback_query(StateFilter(ReviewForm), ReviewCB.filter(F.action == "cancel"))
+async def review_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Отменить» на оценке и «Удалить» на предпросмотре: черновик стирается, меню покупателя."""
+    data = await state.get_data()
+    chat_id = _chat_id(callback)
+    await callback.answer()
+    if isinstance(chat_id, int):
+        await _delete_album(callback.bot, chat_id, data)
+    await state.clear()
+    await _close_inline(callback.message)
+    await _buyer_menu(callback.bot, chat_id)
+
+
 @router.message(ReviewForm.confirm, F.text, ~F.text.in_(_MENU_TEXTS), ~F.text.startswith("/"))
-async def confirm_needs_button(message: Message) -> None:
-    await message.answer(_CONFIRM_HINT, reply_markup=review_confirm_kb())
+async def confirm_needs_button(message: Message, state: FSMContext) -> None:
+    sent = await message.answer(_CONFIRM_HINT, reply_markup=await _confirm_kb(state))
+    await _remember_service(state, sent.message_id)
 
 
 @router.message(ReviewForm.confirm, F.photo)
 async def confirm_ignores_photo(message: Message, state: FSMContext) -> None:
-    await _remind_photo(message, state, _CONFIRM_HINT, review_confirm_kb())
+    await _remind_photo(message, state, _CONFIRM_HINT, await _confirm_kb(state))
 
 
 @router.callback_query(ReviewCB.filter(F.action.in_({"approved", "rejected"})), IsStaff())
@@ -861,17 +1180,12 @@ async def moderate_review(
     moment = review.moderated_at or datetime.now(timezone.utc)
     stamp = _moderation_stamp(callback_data.action, _actor_name(user), moment)
     review_id = review.id
-    author_id = review.user_id
-    # До штампа и сообщения автору. Ошибка Telegram откатывает незакоммиченный
-    # статус, а параллельное открытие «⭐ Отзывы» его ещё не видит.
+    # До штампа. Ошибка Telegram откатывает незакоммиченный статус,
+    # а параллельное открытие «⭐ Отзывы» его ещё не видит.
+    # Автору ничего не пишем: модератор только меняет статус и ставит штамп.
     await session.commit()
     await NoticeUpdater(callback.bot).close(moderation_notices(review_id), stamp)
     # Карточки из памяти уже закрыты. Нажатое сообщение могло туда не попасть
     # после рестарта — тогда штамп ставится здесь. Повтор той же правки не ошибка.
     await _stamp_pressed(callback.message, stamp)
-    author_text = _AUTHOR_PUBLISHED if callback_data.action == "approved" else _AUTHOR_REJECTED
-    try:
-        await callback.bot.send_message(author_id, author_text)
-    except (TelegramForbiddenError, TelegramBadRequest):
-        pass
     await callback.answer(_PUBLISHED if callback_data.action == "approved" else _DECLINED)

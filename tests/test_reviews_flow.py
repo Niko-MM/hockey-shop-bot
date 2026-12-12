@@ -4,6 +4,7 @@
 """
 
 import contextvars
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -40,15 +41,31 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config import settings
 from db.shop_models import Review, UsedOrder, UsedOrderStatus, UsedStick, UsedStickStatus
 from handlers.orders import _REVIEW_ALBUMS, router as orders_router
-from handlers.reviews import ReviewForm, _NOTICES, moderation_notices, router as reviews_router
+from handlers.reviews import (
+    ReviewBrowse,
+    ReviewForm,
+    _NOTICES,
+    moderation_notices,
+    router as reviews_router,
+)
 from keyboards.callbacks import ShopCB
-from keyboards.menu import BTN_ORDERS, BTN_REVIEWS
+from keyboards.menu import (
+    BTN_DECK_EXIT,
+    BTN_DECK_NEXT,
+    BTN_DECK_PREV,
+    BTN_ORDERS,
+    BTN_REVIEWS,
+    SWITCH_TEXT,
+    buyer_menu,
+)
 from keyboards.reviews import (
+    BTN_WRITE_REVIEW,
     ReviewCB,
     format_moderation_review,
     format_public_review,
     review_moderation_kb,
-    reviews_carousel_kb,
+    review_photos_step_kb,
+    reviews_reply_kb,
 )
 from keyboards.shop import orders_list_keyboard
 from repositories.admins import AdminRepository
@@ -75,8 +92,6 @@ _REVIEW_OLD = datetime(2026, 12, 11, 8, 5, tzinfo=timezone.utc)
 _REVIEW_NEW = datetime(2026, 12, 11, 9, 5, tzinfo=timezone.utc)
 _ORDER_AT = datetime(2026, 12, 11, 10, 5, tzinfo=timezone.utc)
 _HIDDEN_AT = datetime(2026, 12, 11, 7, 5, tzinfo=timezone.utc)
-_AUTHOR_OK = "🎉 Ваш отзыв опубликован и уже появился в разделе «⭐ Отзывы»!"
-_AUTHOR_NO = "К сожалению, ваш отзыв не прошёл модерацию."
 OLDEST = datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc)
 MIDDLE = datetime(2026, 6, 1, 9, 0, tzinfo=timezone.utc)
 NEWEST = datetime(2026, 9, 1, 9, 0, tzinfo=timezone.utc)
@@ -122,6 +137,7 @@ class _Api(BaseSession):
         self.blocked: list[SendMessage] = []
         self.media_groups: list[tuple[SendMediaGroup, list[int]]] = []
         self.forbidden: set[int] = set()
+        self.missing: set[int] = set()
         self.fail_edits = False
         self.fail_answer = False
         self.cards: dict[tuple[int, int], dict[str, object]] = {}
@@ -192,6 +208,14 @@ class _Api(BaseSession):
             raise TelegramForbiddenError(
                 method=method,
                 message="Forbidden: bot was blocked by the user",
+            )
+        if (
+            isinstance(method, (SendMessage, SendPhoto, SendMediaGroup))
+            and int(method.chat_id) in self.missing
+        ):
+            raise TelegramBadRequest(
+                method=method,
+                message="Bad Request: chat not found",
             )
         if self.fail_edits and isinstance(method, (EditMessageText, EditMessageCaption)):
             self.failed.append(method)
@@ -366,10 +390,29 @@ def _photo_card(
     )
 
 
+def _reply_rows(markup) -> list[list[str]]:
+    if markup is None:
+        return []
+    return [[button.text for button in row] for row in markup.keyboard]
+
+
 def _callbacks(markup) -> list[list[str | None]]:
     if markup is None:
         return []
     return [[button.callback_data for button in row] for row in markup.inline_keyboard]
+
+
+def _sent_with_action(calls, action: str):
+    for call in reversed(calls):
+        markup = getattr(call, "reply_markup", None)
+        if markup is None or not getattr(markup, "inline_keyboard", None):
+            continue
+        try:
+            _by_action(markup, action)
+        except AssertionError:
+            continue
+        return call
+    raise AssertionError(action)
 
 
 def _by_action(markup, action: str):
@@ -412,17 +455,12 @@ async def _reach_preview(flow: _Flow, monkeypatch) -> SendPhoto:
     await _staff_env(flow.session, monkeypatch)
     buyer = _buyer()
     await flow.send(buyer, text=BTN_REVIEWS)
-    opened = next(call for call in flow.api.calls if isinstance(call, SendMessage) and call.text == _EMPTY)
-    write = _by_action(opened.reply_markup, "write")
-    await flow.click(
-        buyer,
-        write.callback_data,
-        _text_card(BUYER_ID, buyer, opened.text, _delivery_id(flow.api, opened), opened.reply_markup),
-    )
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
+    rating = _sent_with_action(flow.api.calls, "rate")
     await flow.click(
         buyer,
         ReviewCB(action="rate", item_id=5).pack(),
-        _text_card(BUYER_ID, buyer, "Оцени от 1 до 5.", 50),
+        _sent_text(buyer, rating, flow.api),
     )
     await flow.send(buyer, photo="file-stick")
     await flow.send(buyer, text="Отличная клюшка")
@@ -430,6 +468,18 @@ async def _reach_preview(flow: _Flow, monkeypatch) -> SendPhoto:
         call
         for call in reversed(flow.api.calls)
         if isinstance(call, SendPhoto) and call.chat_id == BUYER_ID
+    )
+
+
+def _preview_card(flow: _Flow, preview: SendPhoto) -> Message:
+    buyer = _buyer()
+    return _photo_card(
+        BUYER_ID,
+        buyer,
+        preview.caption or "",
+        preview.photo if isinstance(preview.photo, str) else "file-stick",
+        _delivery_id(flow.api, preview),
+        preview.reply_markup,
     )
 
 
@@ -460,10 +510,6 @@ async def _approved(session, user_id: int, name: str, rating: int, text: str, ph
     review.created_at = created_at
     await session.flush()
     assert await repo.moderate(review.id, "approved", OWNER_ID) is not None
-
-
-def _author_text(action: str) -> str:
-    return _AUTHOR_OK if action == "approved" else _AUTHOR_NO
 
 
 def _answer_text(action: str) -> str:
@@ -574,9 +620,8 @@ async def test_empty_carousel_has_no_arrows(flow):
     assert len(sent) == 1
     assert sent[0].chat_id == BUYER_ID
     assert sent[0].text == _EMPTY
-    assert _callbacks(sent[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 0))
-    actions = [ReviewCB.unpack(item).action for row in _callbacks(sent[0].reply_markup) for item in row]
-    assert actions == ["write", "home"]
+    assert _reply_rows(sent[0].reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=False))
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
 
 
 async def test_carousel_turns_pages_without_wrapping(flow):
@@ -599,49 +644,44 @@ async def test_carousel_turns_pages_without_wrapping(flow):
     await flow.send(buyer, text=BTN_REVIEWS)
     opened = _of(flow.api.calls, SendPhoto)
     assert len(opened) == 1
-    assert opened[0].caption == format_public_review(newest)
+    assert opened[0].caption == format_public_review(newest, page=0, total=3)
     assert opened[0].photo == "photo-new"
-    assert _callbacks(opened[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 3))
-    card = _photo_card(
-        BUYER_ID,
-        buyer,
-        opened[0].caption,
-        "photo-new",
-        _delivery_id(flow.api, opened[0]),
-        opened[0].reply_markup,
-    )
+    assert _reply_rows(opened[0].reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=True))
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
+    first_id = _delivery_id(flow.api, opened[0])
 
-    await flow.click(buyer, _by_action(opened[0].reply_markup, "prev").callback_data, card)
-    assert _of(flow.api.calls, EditMessageMedia) == []
+    before = len(_of(flow.api.calls, SendPhoto))
+    await flow.send(buyer, text=BTN_DECK_PREV)
+    assert len(_of(flow.api.calls, SendPhoto)) == before
     assert (await flow.state(BUYER_ID).get_data())["review_page"] == 0
 
-    await flow.click(buyer, _by_action(opened[0].reply_markup, "next").callback_data, card)
-    first = _of(flow.api.calls, EditMessageMedia)[-1]
-    assert isinstance(first.media, InputMediaPhoto)
-    assert first.media.media == "photo-mid"
-    assert first.media.caption == format_public_review(middle)
-    assert _callbacks(first.reply_markup) == _callbacks(reviews_carousel_kb(1, 3))
-    assert first.chat_id == BUYER_ID and first.message_id == card.message_id
+    await flow.send(buyer, text=BTN_DECK_NEXT)
+    first = _of(flow.api.calls, SendPhoto)[-1]
+    assert first.photo == "photo-mid"
+    assert first.caption == format_public_review(middle, page=1, total=3)
+    assert first.chat_id == BUYER_ID
+    assert _reply_rows(first.reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=True))
+    assert any(first_id in list(call.message_ids) for call in _of(flow.api.calls, DeleteMessages))
+    assert (await flow.state(BUYER_ID).get_data())["review_page"] == 1
 
-    await flow.click(buyer, _by_action(first.reply_markup, "next").callback_data, card)
-    second = _of(flow.api.calls, EditMessageMedia)[-1]
-    assert isinstance(second.media, InputMediaPhoto)
-    assert second.media.media == "photo-old"
-    assert second.media.caption == format_public_review(oldest)
-    assert _callbacks(second.reply_markup) == _callbacks(reviews_carousel_kb(2, 3))
-
-    before = len(_of(flow.api.calls, EditMessageMedia))
-    await flow.click(buyer, _by_action(second.reply_markup, "next").callback_data, card)
-    assert len(_of(flow.api.calls, EditMessageMedia)) == before
+    await flow.send(buyer, text=BTN_DECK_NEXT)
+    second = _of(flow.api.calls, SendPhoto)[-1]
+    assert second.photo == "photo-old"
+    assert second.caption == format_public_review(oldest, page=2, total=3)
     assert (await flow.state(BUYER_ID).get_data())["review_page"] == 2
 
-    await flow.click(buyer, _by_action(second.reply_markup, "prev").callback_data, card)
-    back = _of(flow.api.calls, EditMessageMedia)[-1]
-    assert isinstance(back.media, InputMediaPhoto)
-    assert back.media.media == "photo-mid"
-    assert back.media.caption == format_public_review(middle)
+    before = len(_of(flow.api.calls, SendPhoto))
+    await flow.send(buyer, text=BTN_DECK_NEXT)
+    assert len(_of(flow.api.calls, SendPhoto)) == before
+    assert (await flow.state(BUYER_ID).get_data())["review_page"] == 2
+
+    await flow.send(buyer, text=BTN_DECK_PREV)
+    back = _of(flow.api.calls, SendPhoto)[-1]
+    assert back.photo == "photo-mid"
+    assert back.caption == format_public_review(middle, page=1, total=3)
     assert (await flow.state(BUYER_ID).get_data())["review_page"] == 1
     assert (await flow.state(BUYER_ID).get_data())["review_total"] == 3
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
 
 
 async def test_pending_review_blocks_form(flow):
@@ -649,22 +689,16 @@ async def test_pending_review_blocks_form(flow):
     await repo.create_review(BUYER_ID, "Максим", 4, "уже жду", ["file-wait"])
     buyer = _buyer()
     await flow.send(buyer, text=BTN_REVIEWS)
-    opened = next(call for call in flow.api.calls if isinstance(call, SendMessage) and call.text == _EMPTY)
     before = len(flow.api.calls)
 
-    await flow.click(
-        buyer,
-        _by_action(opened.reply_markup, "write").callback_data,
-        _text_card(BUYER_ID, buyer, opened.text, _delivery_id(flow.api, opened), opened.reply_markup),
-    )
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
 
     fresh = flow.api.calls[before:]
-    answers = _of(fresh, AnswerCallbackQuery)
-    assert len(answers) == 1
-    assert answers[0].text == _PENDING
-    assert answers[0].show_alert is True
-    assert _of(fresh, SendMessage) == []
-    assert await flow.state(BUYER_ID).get_state() is None
+    sent = _of(fresh, SendMessage)
+    assert len(sent) == 1
+    assert sent[0].chat_id == BUYER_ID
+    assert sent[0].text == _PENDING
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
     assert await repo.has_pending(BUYER_ID) is True
     stored = list(await flow.session.scalars(select(Review)))
     assert len(stored) == 1
@@ -692,6 +726,14 @@ async def test_submit_review_notifies_staff(flow, monkeypatch):
     thanks = [call for call in _of(flow.api.calls, SendMessage) if call.text == _THANKS]
     assert len(thanks) == 1
     assert thanks[0].chat_id == BUYER_ID
+    assert _reply_rows(thanks[0].reply_markup) == _reply_rows(buyer_menu())
+    preview_photo = next(
+        method
+        for method in reversed(flow.api.calls)
+        if isinstance(method, SendPhoto) and method.chat_id == BUYER_ID
+    )
+    preview_id = _delivery_id(flow.api, preview_photo)
+    assert any(preview_id in list(call.message_ids) for call in _of(flow.api.calls, DeleteMessages))
 
     staff = [
         (method, message_id)
@@ -728,10 +770,22 @@ async def test_text_previews_and_only_send_creates_review(flow, monkeypatch):
     assert "Максим" in (preview.caption or "")
     assert "Отличная клюшка" in (preview.caption or "")
     assert _by_action(preview.reply_markup, "send").text == "✅ Отправить на публикацию"
-    assert [ReviewCB.unpack(item).action for row in _callbacks(preview.reply_markup) for item in row] == [
+    assert [ReviewCB.unpack(item).action for row in _callbacks(preview.reply_markup) for item in row if item] == [
+        "add_photos",
+        "edit_text",
         "send",
-        "home",
+        "cancel",
     ]
+    prompt = next(
+        call
+        for call in flow.api.calls
+        if isinstance(call, SendMessage) and call.text and "Напишите текст отзыва" in call.text
+    )
+    assert prompt.parse_mode == "HTML"
+    assert "<b>Напишите текст отзыва</b>" in prompt.text
+    assert "<blockquote>" in prompt.text
+    assert "800" in prompt.text
+    assert _by_action(prompt.reply_markup, "back_photos")
     assert not any(
         isinstance(method, SendPhoto) and method.chat_id in {OWNER_ID, ADMIN_ID} for method in flow.api.calls
     )
@@ -793,9 +847,9 @@ async def test_approved_review_shows_in_buyer_carousel(flow, monkeypatch):
     assert len(opened) == 1
     assert opened[0].chat_id == BUYER_ID
     assert opened[0].photo == "file-stick"
-    assert opened[0].caption == format_public_review(stored)
+    assert opened[0].caption == format_public_review(stored, page=0, total=1)
     assert "Отличная клюшка" in (opened[0].caption or "")
-    assert _callbacks(opened[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 1))
+    assert _reply_rows(opened[0].reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=False))
 
 
 async def test_approval_stays_in_carousel_if_answer_fails(flow, monkeypatch):
@@ -827,12 +881,12 @@ async def test_approval_stays_in_carousel_if_answer_fails(flow, monkeypatch):
     opened = _of(flow.api.calls[before:], SendPhoto)
     assert len(opened) == 1
     assert opened[0].chat_id == BUYER_ID
-    assert opened[0].caption == format_public_review(stored)
-    assert _callbacks(opened[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 1))
+    assert opened[0].caption == format_public_review(stored, page=0, total=1)
+    assert _reply_rows(opened[0].reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=False))
 
 
 @pytest.mark.parametrize("action", ["approved", "rejected"])
-async def test_moderation_stamps_notices_and_tells_author(flow, monkeypatch, action):
+async def test_moderation_stamps_notices_without_telling_author(flow, monkeypatch, action):
     review = await _submit(flow, monkeypatch)
     review_id = review.id
     notices = moderation_notices(review_id)
@@ -861,9 +915,7 @@ async def test_moderation_stamps_notices_and_tells_author(flow, monkeypatch, act
     assert flow.api.ignored[0].chat_id == OWNER_ID
     assert flow.api.ignored[0].message_id == message_id
     assert flow.api.ignored[0].caption == f"{method.caption}\n\n{stamp}"
-    told = [call for call in _of(fresh, SendMessage) if call.chat_id == BUYER_ID]
-    assert len(told) == 1
-    assert told[0].text == _author_text(action)
+    assert not any(isinstance(call, SendMessage) and call.chat_id == BUYER_ID for call in fresh)
     answers = _of(fresh, AnswerCallbackQuery)
     assert answers[-1].text == _answer_text(action)
     assert not answers[-1].show_alert
@@ -916,8 +968,9 @@ async def test_restart_stamps_pressed_message(flow, monkeypatch, action, photo):
     assert _buttons_removed(edits[0])
     assert flow.api.ignored == []
     assert _of(flow.api.calls, EditMessageText if photo else EditMessageCaption) == []
-    told = [call for call in _of(flow.api.calls, SendMessage) if call.chat_id == BUYER_ID]
-    assert [call.text for call in told] == [_author_text(action)]
+    assert not any(
+        isinstance(call, SendMessage) and call.chat_id == BUYER_ID for call in flow.api.calls
+    )
     assert _of(flow.api.calls, AnswerCallbackQuery)[-1].text == _answer_text(action)
 
     flow.session.expire_all()
@@ -989,8 +1042,7 @@ async def test_blocked_author_does_not_undo_moderation(flow, monkeypatch):
         _photo_card(OWNER_ID, _owner(), method.caption, method.photo, message_id, method.reply_markup),
     )
 
-    assert [call.chat_id for call in flow.api.blocked] == [BUYER_ID]
-    assert flow.api.blocked[0].text == _AUTHOR_OK
+    assert flow.api.blocked == []
     fresh = flow.api.calls[before:]
     assert _of(fresh, EditMessageCaption)
     assert _of(fresh, AnswerCallbackQuery)[-1].text == _PUBLISHED
@@ -1027,8 +1079,9 @@ async def test_edit_error_does_not_undo_moderation(flow, monkeypatch):
     assert len(flow.api.failed) == 1
     assert flow.api.failed[0].caption == f"Отзыв\n\n{_stamp('rejected')}"
     assert _of(flow.api.calls, AnswerCallbackQuery)[-1].text == _DECLINED
-    told = [call for call in _of(flow.api.calls, SendMessage) if call.chat_id == BUYER_ID]
-    assert [call.text for call in told] == [_AUTHOR_NO]
+    assert not any(
+        isinstance(call, SendMessage) and call.chat_id == BUYER_ID for call in flow.api.calls
+    )
     flow.session.expire_all()
     stored = await ReviewRepository(flow.session).get_by_id(review_id)
     assert stored is not None
@@ -1058,6 +1111,293 @@ async def test_buyer_cannot_moderate(flow, monkeypatch):
     assert stored is not None
     assert stored.status == "pending"
     assert stored.moderated_by is None
+
+
+async def test_deck_buttons_outside_reviews_are_ignored(flow):
+    """‹, › и «Выйти» без ленты отзывов этот роутер не забирает."""
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_DECK_PREV)
+    await flow.send(buyer, text=BTN_DECK_NEXT)
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+    assert flow.api.calls == []
+    assert await flow.state(BUYER_ID).get_state() is None
+
+
+async def test_exit_from_carousel_drops_card_and_opens_menu(flow):
+    await _approved(flow.session, 1, "Новый", 5, "свежий", "photo-new", NEWEST)
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    opened = _of(flow.api.calls, SendPhoto)[-1]
+    opened_id = _delivery_id(flow.api, opened)
+    before = len(flow.api.calls)
+
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+
+    fresh = flow.api.calls[before:]
+    assert any(opened_id in list(call.message_ids) for call in _of(fresh, DeleteMessages))
+    menu = _of(fresh, SendMessage)
+    assert len(menu) == 1
+    assert menu[0].text == SWITCH_TEXT
+    assert menu[0].chat_id == BUYER_ID
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.state(BUYER_ID).get_state() is None
+    assert await flow.state(BUYER_ID).get_data() == {}
+
+
+async def test_exit_from_form_clears_draft(flow):
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
+    rating = _sent_with_action(flow.api.calls, "rate")
+    rating_id = _delivery_id(flow.api, rating)
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.rating.state
+    before = len(flow.api.calls)
+
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+
+    fresh = flow.api.calls[before:]
+    assert any(rating_id in list(call.message_ids) for call in _of(fresh, DeleteMessages))
+    menu = _of(fresh, SendMessage)
+    assert len(menu) == 1
+    assert menu[0].text == SWITCH_TEXT
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.state(BUYER_ID).get_state() is None
+
+
+async def test_back_rating_returns_to_score(flow):
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
+    rating = _sent_with_action(flow.api.calls, "rate")
+    await flow.click(
+        buyer,
+        ReviewCB(action="rate", item_id=4).pack(),
+        _sent_text(buyer, rating, flow.api),
+    )
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.photos.state
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["rating"] == 4
+    assert data["adding_photos"] is False
+    photos_step = _of(flow.api.calls, EditMessageText)[-1]
+    assert photos_step.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert _callbacks(photos_step.reply_markup) == _callbacks(
+        review_photos_step_kb(can_finish_add=False)
+    )
+    await flow.click(
+        buyer,
+        ReviewCB(action="back_rating").pack(),
+        _text_card(
+            BUYER_ID,
+            buyer,
+            photos_step.text or "",
+            photos_step.message_id,
+            photos_step.reply_markup,
+        ),
+    )
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.rating.state
+    back = _of(flow.api.calls, EditMessageText)[-1]
+    assert back.text == "Оцени от 1 до 5."
+    assert _by_action(back.reply_markup, "rate")
+    assert _by_action(back.reply_markup, "cancel")
+
+
+async def test_back_photos_returns_to_photo_step(flow):
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
+    rating = _sent_with_action(flow.api.calls, "rate")
+    await flow.click(
+        buyer,
+        ReviewCB(action="rate", item_id=5).pack(),
+        _sent_text(buyer, rating, flow.api),
+    )
+    await flow.send(buyer, photo="file-stick")
+    prompt = next(
+        call
+        for call in flow.api.calls
+        if isinstance(call, SendMessage) and call.text and "Напишите текст отзыва" in call.text
+    )
+    await flow.click(
+        buyer,
+        ReviewCB(action="back_photos").pack(),
+        _sent_text(buyer, prompt, flow.api),
+    )
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.photos.state
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["photo_file_ids"] == ["file-stick"]
+    assert data["adding_photos"] is False
+    edited = _of(flow.api.calls, EditMessageText)[-1]
+    assert edited.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert _callbacks(edited.reply_markup) == _callbacks(review_photos_step_kb(can_finish_add=False))
+
+
+async def test_add_photos_appends_and_previews(flow, monkeypatch):
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
+    preview_id = _delivery_id(flow.api, preview)
+    await flow.click(
+        buyer,
+        _by_action(preview.reply_markup, "add_photos").callback_data,
+        _preview_card(flow, preview),
+    )
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.photos.state
+    assert (await flow.state(BUYER_ID).get_data())["adding_photos"] is True
+    ask = _sent_with_action(flow.api.calls, "to_preview")
+    assert ask.text == "Пришли фото отзыва: от 1 до 10 штук. Можно одним снимком или альбомом."
+    assert _callbacks(ask.reply_markup) == _callbacks(review_photos_step_kb(can_finish_add=True))
+
+    await flow.send(buyer, photo="file-extra")
+
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["photo_file_ids"] == ["file-stick", "file-extra"]
+    assert data["text"] == "Отличная клюшка"
+    assert data["adding_photos"] is False
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.confirm.state
+    group = _of(flow.api.calls, SendMediaGroup)[-1]
+    assert group.chat_id == BUYER_ID
+    assert [item.media for item in group.media] == ["file-stick", "file-extra"]
+    card = _sent_with_action(flow.api.calls, "send")
+    assert "Отличная клюшка" in (card.text or "")
+    assert _by_action(card.reply_markup, "add_photos")
+    assert any(preview_id in list(call.message_ids) for call in _of(flow.api.calls, DeleteMessages))
+
+
+async def test_to_preview_without_new_photo_keeps_draft(flow, monkeypatch):
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
+    await flow.click(
+        buyer,
+        _by_action(preview.reply_markup, "add_photos").callback_data,
+        _preview_card(flow, preview),
+    )
+    ask = _sent_with_action(flow.api.calls, "to_preview")
+    await flow.click(
+        buyer,
+        ReviewCB(action="to_preview").pack(),
+        _sent_text(buyer, ask, flow.api),
+    )
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["photo_file_ids"] == ["file-stick"]
+    assert data["text"] == "Отличная клюшка"
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.confirm.state
+    shown = [call for call in flow.api.calls if isinstance(call, SendPhoto) and call.chat_id == BUYER_ID]
+    assert shown[-1].photo == "file-stick"
+    assert "Отличная клюшка" in (shown[-1].caption or "")
+    assert _by_action(shown[-1].reply_markup, "send")
+
+
+async def test_edit_text_keeps_photos(flow, monkeypatch):
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
+    await flow.click(
+        buyer,
+        _by_action(preview.reply_markup, "edit_text").callback_data,
+        _preview_card(flow, preview),
+    )
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.text.state
+    assert (await flow.state(BUYER_ID).get_data())["editing_text"] is True
+    assert (await flow.state(BUYER_ID).get_data())["photo_file_ids"] == ["file-stick"]
+    prompt = next(
+        call
+        for call in reversed(flow.api.calls)
+        if isinstance(call, SendMessage) and call.text and "Напишите текст отзыва" in call.text
+    )
+    assert _by_action(prompt.reply_markup, "to_preview")
+
+    await flow.send(buyer, text="Новая формулировка")
+
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["photo_file_ids"] == ["file-stick"]
+    assert data["text"] == "Новая формулировка"
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.confirm.state
+    shown = [call for call in flow.api.calls if isinstance(call, SendPhoto) and call.chat_id == BUYER_ID]
+    assert shown[-1].photo == "file-stick"
+    assert "Новая формулировка" in (shown[-1].caption or "")
+    assert "Отличная клюшка" not in (shown[-1].caption or "")
+
+
+async def test_cancel_draft_clears_preview_and_opens_menu(flow, monkeypatch):
+    preview = await _reach_preview(flow, monkeypatch)
+    preview_id = _delivery_id(flow.api, preview)
+    buyer = _buyer()
+    before = len(flow.api.calls)
+
+    await flow.click(
+        buyer,
+        _by_action(preview.reply_markup, "cancel").callback_data,
+        _preview_card(flow, preview),
+    )
+
+    fresh = flow.api.calls[before:]
+    assert any(preview_id in list(call.message_ids) for call in _of(fresh, DeleteMessages))
+    assert _of(fresh, DeleteMessage)
+    menu = [call for call in _of(fresh, SendMessage) if call.text == SWITCH_TEXT]
+    assert len(menu) == 1
+    assert menu[0].chat_id == BUYER_ID
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.state(BUYER_ID).get_state() is None
+    assert await flow.session.scalar(select(Review.id)) is None
+
+
+async def test_cancel_on_rating_returns_to_menu(flow):
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    await flow.send(buyer, text=BTN_WRITE_REVIEW)
+    rating = _sent_with_action(flow.api.calls, "rate")
+    await flow.click(
+        buyer,
+        _by_action(rating.reply_markup, "cancel").callback_data,
+        _sent_text(buyer, rating, flow.api),
+    )
+    assert await flow.state(BUYER_ID).get_state() is None
+    menu = [call for call in _of(flow.api.calls, SendMessage) if call.text == SWITCH_TEXT]
+    assert len(menu) == 1
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.session.scalar(select(Review.id)) is None
+
+
+async def test_add_photos_stops_at_album_limit(flow, monkeypatch):
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
+    state = flow.state(BUYER_ID)
+    data = await state.get_data()
+    data["photo_file_ids"] = [f"file-{index}" for index in range(10)]
+    await state.set_data(data)
+    before = len(flow.api.calls)
+
+    await flow.click(
+        buyer,
+        ReviewCB(action="add_photos").pack(),
+        _preview_card(flow, preview),
+    )
+
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.confirm.state
+    assert _of(flow.api.calls[before:], SendMessage) == []
+    assert (await flow.state(BUYER_ID).get_data())["photo_file_ids"] == [
+        f"file-{index}" for index in range(10)
+    ]
+
+
+async def test_notify_staff_skips_missing_chat(flow, monkeypatch, caplog):
+    flow.api.missing.add(OWNER_ID)
+    with caplog.at_level(logging.WARNING, logger="handlers.reviews"):
+        review = await _submit(flow, monkeypatch)
+
+    assert review.status == "pending"
+    staff = [
+        method.chat_id
+        for method in flow.api.calls
+        if isinstance(method, SendPhoto) and method.chat_id in {OWNER_ID, ADMIN_ID}
+    ]
+    assert staff == [ADMIN_ID]
+    assert [notice.chat_id for notice in moderation_notices(review.id)] == [ADMIN_ID]
+    assert any(
+        "chat not found" in record.message and str(OWNER_ID) in record.message
+        for record in caplog.records
+    )
+    thanks = [call for call in _of(flow.api.calls, SendMessage) if call.text == _THANKS]
+    assert len(thanks) == 1
+    assert thanks[0].chat_id == BUYER_ID
 
 
 async def test_orders_list_shows_pending_reviews_with_orders(flow, monkeypatch):
