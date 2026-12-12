@@ -36,11 +36,12 @@ async def main() -> None:
     dp.include_router(orders_router)
     # Раньше used: «Списать по номеру» забирает сервис, пока старый woff живёт в used.
     dp.include_router(service_router)
+    # Раньше used и shop: «‹», «›» и «Выйти» лента берёт только в своих состояниях,
+    # а «Отзывы» должна открываться раньше витрины.
+    dp.include_router(reviews_router)
     dp.include_router(used_router)
     # Раньше shop: кнопки «Клюшки», «Форма» и «Аксессуары» разбирает каталог.
     dp.include_router(catalog_router)
-    # Раньше shop: «Отзывы» — карусель и форма покупателя.
-    dp.include_router(reviews_router)
     dp.include_router(shop_router)
     dp.include_router(menu_router)
 

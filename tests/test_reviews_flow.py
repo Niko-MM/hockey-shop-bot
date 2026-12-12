@@ -1,6 +1,7 @@
 """Карусель, форма и модерация отзывов. Telegram не вызывается: сессия бота запоминает методы.
 
 Список «Заявки» у персонала идёт через роутер заявок в том же диспетчере.
+Колода б/у подключена сразу после отзывов, как в bot.py: иначе «‹», «›» и «Выйти» глотает она.
 """
 
 import contextvars
@@ -48,6 +49,7 @@ from handlers.reviews import (
     moderation_notices,
     router as reviews_router,
 )
+from handlers.used import router as used_router
 from keyboards.callbacks import ShopCB
 from keyboards.menu import (
     BTN_DECK_EXIT,
@@ -117,7 +119,9 @@ class _SessionMiddleware(BaseMiddleware):
 
 _DP = Dispatcher()
 _DP.update.middleware(_SessionMiddleware())
+# Как в bot.py: отзывы раньше колоды б/у, иначе та забирает «‹», «›» и «Выйти».
 _DP.include_router(reviews_router)
+_DP.include_router(used_router)
 _DP.include_router(orders_router)
 
 
@@ -1121,6 +1125,55 @@ async def test_deck_buttons_outside_reviews_are_ignored(flow):
     await flow.send(buyer, text=BTN_DECK_EXIT)
     assert flow.api.calls == []
     assert await flow.state(BUYER_ID).get_state() is None
+
+
+async def test_carousel_buttons_are_not_taken_by_used_deck(flow):
+    """В порядке bot.py (отзывы, затем б/у) лента сама листается и закрывается.
+
+    Колода б/у слушает те же «‹», «›» и «Выйти» без состояния. Если она стоит
+    выше, страница не меняется и «Выйти» не возвращает меню покупателя.
+    """
+    assert _DP.sub_routers.index(reviews_router) < _DP.sub_routers.index(used_router)
+    await _approved(flow.session, 1, "Старый", 3, "давний", "photo-old", OLDEST)
+    await _approved(flow.session, 2, "Новый", 5, "свежий", "photo-new", NEWEST)
+    repo = ReviewRepository(flow.session)
+    flow.session.expire_all()
+    newest = await repo.get_approved_by_offset(0)
+    oldest = await repo.get_approved_by_offset(1)
+    assert newest is not None and oldest is not None
+
+    buyer = _buyer()
+    await flow.send(buyer, text=BTN_REVIEWS)
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
+    assert (await flow.state(BUYER_ID).get_data())["review_page"] == 0
+
+    await flow.send(buyer, text=BTN_DECK_NEXT)
+    nxt = _of(flow.api.calls, SendPhoto)[-1]
+    assert nxt.photo == "photo-old"
+    assert nxt.caption == format_public_review(oldest, page=1, total=2)
+    assert _reply_rows(nxt.reply_markup) == _reply_rows(reviews_reply_kb(has_arrows=True))
+    assert (await flow.state(BUYER_ID).get_data())["review_page"] == 1
+
+    await flow.send(buyer, text=BTN_DECK_PREV)
+    prev = _of(flow.api.calls, SendPhoto)[-1]
+    assert prev.photo == "photo-new"
+    assert prev.caption == format_public_review(newest, page=0, total=2)
+    assert await flow.state(BUYER_ID).get_state() == ReviewBrowse.viewing.state
+    assert (await flow.state(BUYER_ID).get_data())["review_page"] == 0
+
+    before = len(flow.api.calls)
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+    menu = _of(flow.api.calls[before:], SendMessage)
+    assert len(menu) == 1
+    assert menu[0].text == SWITCH_TEXT
+    assert menu[0].chat_id == BUYER_ID
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.state(BUYER_ID).get_state() is None
+    assert not any(
+        isinstance(call, SendMessage)
+        and call.text in {"Это начало.", "Это конец колоды.", "Это единственная."}
+        for call in flow.api.calls
+    )
 
 
 async def test_exit_from_carousel_drops_card_and_opens_menu(flow):
