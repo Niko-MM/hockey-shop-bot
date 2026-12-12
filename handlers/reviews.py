@@ -1,13 +1,14 @@
-"""Отзывы покупателя: карусель опубликованных и форма нового отзыва.
+"""Отзывы покупателя: карусель опубликованных, форма нового отзыва и модерация.
 
 Карусель повторяет витрину: одно фото — подпись и кнопки на нём, два и больше —
 альбом, текст с кнопками следующим сообщением. Id кадров альбома лежат в FSM
 под ключом album и стираются при листании, чтобы старые снимки не копились.
 
-Модерация (approved / rejected) — следующий шаг. Здесь карточка только уходит
-владельцу и админам. Куда она встала, помнит moderation_notices: у объекта те же
-поля, что NoticeUpdater читает у заявки (chat_id, message_id, kind, body,
-with_buttons). Отдельной таблицы под отзывы в схеме нет.
+Карточка на модерацию уходит владельцу и админам. Куда она встала, помнит
+moderation_notices: у объекта те же поля, что NoticeUpdater читает у заявки
+(chat_id, message_id, kind, body, with_buttons). Отдельной таблицы под отзывы
+в схеме нет. После рестарта список пуст — штамп тогда ставится на нажатое
+сообщение, как повторная правка карточки заявки.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message, User
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import settings
 from keyboards.menu import (
     BTN_ACCESSORIES,
     BTN_ADD_USED,
@@ -62,6 +64,8 @@ from keyboards.reviews import (
 )
 from repositories.reviews import ReviewRepository
 from services.notify import StaffNotifier
+from services.order_notices import NoticeUpdater
+from utils.access import IsStaff
 
 router = Router()
 
@@ -90,6 +94,11 @@ _THANKS = "Спасибо! Отзыв отправлен на проверку."
 _RESTART = "Собери отзыв заново: открой «Отзывы»."
 _RATING_BUTTON = "Выбери оценку кнопкой."
 _CONFIRM_HINT = "Проверь отзыв и нажми «Отправить на публикацию»."
+_ALREADY = "Отзыв уже обработан"
+_PUBLISHED = "Отзыв опубликован"
+_DECLINED = "Отзыв отклонён"
+_AUTHOR_PUBLISHED = "🎉 Ваш отзыв опубликован и уже появился в разделе «⭐ Отзывы»!"
+_AUTHOR_REJECTED = "К сожалению, ваш отзыв не прошёл модерацию."
 
 # Кнопки меню не считаем текстом отзыва: их забирают свои хендлеры.
 _MENU_TEXTS = frozenset(
@@ -161,6 +170,50 @@ def _author_name(user: User) -> str:
     if not name:
         return "Покупатель"
     return name[:128]
+
+
+def _actor_name(user: User) -> str:
+    """Имя в штампе, как у заявки: full_name, а если его нет — telegram id."""
+    return (user.full_name or "").strip() or str(user.id)
+
+
+def _shop_time(value: datetime) -> datetime:
+    """Наивное время из базы — UTC. На штампе — settings.tz."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(settings.tz)
+
+
+def _moderation_stamp(action: str, actor_name: str, moment: datetime) -> str:
+    """«✅ Опубликовано — Иван, 11.12 14:05» или «❌ Отклонено — …»."""
+    mark = "✅ Опубликовано" if action == "approved" else "❌ Отклонено"
+    return f"{mark} — {actor_name}, {_shop_time(moment).strftime('%d.%m %H:%M')}"
+
+
+async def _stamp_pressed(message: object, stamp: str) -> None:
+    """Отметка на нажатой карточке. Повтор той же правки из NoticeUpdater — не ошибка."""
+    if not isinstance(message, Message):
+        return
+    photo = bool(message.photo)
+    current = (message.caption if photo else message.text) or ""
+    text = f"{current}\n\n{stamp}"
+    try:
+        if photo:
+            await message.edit_caption(caption=text, reply_markup=None)
+        else:
+            await message.edit_text(text, reply_markup=None)
+    except TelegramBadRequest:
+        return
+
+
+async def _drop_buttons(message: object) -> None:
+    """Снимает клавиатуру, если на нажатом сообщении она ещё висит."""
+    if not isinstance(message, Message) or message.reply_markup is None:
+        return
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        return
 
 
 def _message_text(text: str) -> str:
@@ -779,3 +832,37 @@ async def confirm_needs_button(message: Message) -> None:
 @router.message(ReviewForm.confirm, F.photo)
 async def confirm_ignores_photo(message: Message, state: FSMContext) -> None:
     await _remind_photo(message, state, _CONFIRM_HINT, review_confirm_kb())
+
+
+@router.callback_query(ReviewCB.filter(F.action.in_({"approved", "rejected"})), IsStaff())
+async def moderate_review(
+    callback: CallbackQuery,
+    callback_data: ReviewCB,
+    session: AsyncSession,
+) -> None:
+    """Публикация или отказ. Повторный клик не меняет уже закрытый отзыв."""
+    user = callback.from_user
+    if user is None:
+        return
+    repo = ReviewRepository(session)
+    review = await repo.moderate(
+        review_id=callback_data.item_id,
+        status=callback_data.action,
+        moderator_id=user.id,
+    )
+    if review is None:
+        await callback.answer(_ALREADY, show_alert=True)
+        await _drop_buttons(callback.message)
+        return
+    moment = review.moderated_at or datetime.now(timezone.utc)
+    stamp = _moderation_stamp(callback_data.action, _actor_name(user), moment)
+    await NoticeUpdater(callback.bot).close(moderation_notices(review.id), stamp)
+    # Карточки из памяти уже закрыты. Нажатое сообщение могло туда не попасть
+    # после рестарта — тогда штамп ставится здесь. Повтор той же правки не ошибка.
+    await _stamp_pressed(callback.message, stamp)
+    author_text = _AUTHOR_PUBLISHED if callback_data.action == "approved" else _AUTHOR_REJECTED
+    try:
+        await callback.bot.send_message(review.user_id, author_text)
+    except (TelegramForbiddenError, TelegramBadRequest):
+        pass
+    await callback.answer(_PUBLISHED if callback_data.action == "approved" else _DECLINED)
