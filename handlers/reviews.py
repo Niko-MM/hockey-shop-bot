@@ -764,6 +764,9 @@ async def take_review_text(message: Message, state: FSMContext) -> None:
         await message.answer(_RESTART, reply_markup=buyer_menu())
         return
     await state.update_data(text=raw)
+    # Состояние подтверждения — до превью. Кнопка «Отправить» может прийти,
+    # пока Telegram ещё принимает сообщение с карточкой: изоляции событий нет.
+    await state.set_state(ReviewForm.confirm)
     preview = SimpleNamespace(
         rating=rating,
         author_name=_author_name(user),
@@ -771,7 +774,6 @@ async def take_review_text(message: Message, state: FSMContext) -> None:
         created_at=datetime.now(timezone.utc),
     )
     await _show_card(message, state, format_public_review(preview), review_confirm_kb(), photos)
-    await state.set_state(ReviewForm.confirm)
 
 
 @router.message(ReviewForm.text, F.photo)
@@ -809,6 +811,8 @@ async def send_review(
         text=text,
         photo_file_ids=photos,
     )
+    # До рассылки: ошибка Telegram иначе откатит pending, и персонал его не увидит.
+    await session.commit()
     await callback.answer()
     await _notify_staff(callback.bot, session, review, user.username)
     chat_id = _chat_id(callback)
@@ -856,13 +860,18 @@ async def moderate_review(
         return
     moment = review.moderated_at or datetime.now(timezone.utc)
     stamp = _moderation_stamp(callback_data.action, _actor_name(user), moment)
-    await NoticeUpdater(callback.bot).close(moderation_notices(review.id), stamp)
+    review_id = review.id
+    author_id = review.user_id
+    # До штампа и сообщения автору. Ошибка Telegram откатывает незакоммиченный
+    # статус, а параллельное открытие «⭐ Отзывы» его ещё не видит.
+    await session.commit()
+    await NoticeUpdater(callback.bot).close(moderation_notices(review_id), stamp)
     # Карточки из памяти уже закрыты. Нажатое сообщение могло туда не попасть
     # после рестарта — тогда штамп ставится здесь. Повтор той же правки не ошибка.
     await _stamp_pressed(callback.message, stamp)
     author_text = _AUTHOR_PUBLISHED if callback_data.action == "approved" else _AUTHOR_REJECTED
     try:
-        await callback.bot.send_message(review.user_id, author_text)
+        await callback.bot.send_message(author_id, author_text)
     except (TelegramForbiddenError, TelegramBadRequest):
         pass
     await callback.answer(_PUBLISHED if callback_data.action == "approved" else _DECLINED)

@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from db.shop_models import Review
-from handlers.reviews import _NOTICES, moderation_notices, router as reviews_router
+from handlers.reviews import ReviewForm, _NOTICES, moderation_notices, router as reviews_router
 from keyboards.menu import BTN_REVIEWS
 from keyboards.reviews import ReviewCB, format_public_review, review_moderation_kb, reviews_carousel_kb
 from repositories.admins import AdminRepository
@@ -101,6 +101,7 @@ class _Api(BaseSession):
         self.blocked: list[SendMessage] = []
         self.forbidden: set[int] = set()
         self.fail_edits = False
+        self.fail_answer = False
         self.cards: dict[tuple[int, int], dict[str, object]] = {}
         self._seq = 100
 
@@ -159,6 +160,11 @@ class _Api(BaseSession):
         return state.get("text") == method.text
 
     async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, AnswerCallbackQuery) and self.fail_answer:
+            raise TelegramBadRequest(
+                method=method,
+                message="Bad Request: query is too old",
+            )
         if isinstance(method, SendMessage) and method.chat_id in self.forbidden:
             self.blocked.append(method)
             raise TelegramForbiddenError(
@@ -376,8 +382,8 @@ async def _staff_env(session: AsyncSession, monkeypatch) -> None:
     await AdminRepository(session).add(ADMIN_ID, "Ольга", None, OWNER_ID)
 
 
-async def _submit(flow: _Flow, monkeypatch) -> Review:
-    """Оценка, одно фото, текст и отправка. Возвращает pending-отзыв."""
+async def _reach_preview(flow: _Flow, monkeypatch) -> SendPhoto:
+    """Оценка, фото и текст. Превью уже на экране, в базе отзыва ещё нет."""
     await _staff_env(flow.session, monkeypatch)
     buyer = _buyer()
     await flow.send(buyer, text=BTN_REVIEWS)
@@ -395,10 +401,28 @@ async def _submit(flow: _Flow, monkeypatch) -> Review:
     )
     await flow.send(buyer, photo="file-stick")
     await flow.send(buyer, text="Отличная клюшка")
+    return next(
+        call
+        for call in reversed(flow.api.calls)
+        if isinstance(call, SendPhoto) and call.chat_id == BUYER_ID
+    )
+
+
+async def _submit(flow: _Flow, monkeypatch) -> Review:
+    """Оценка, одно фото, текст и отправка. Возвращает pending-отзыв."""
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
     await flow.click(
         buyer,
-        ReviewCB(action="send").pack(),
-        _text_card(BUYER_ID, buyer, "Проверь отзыв", 51),
+        _by_action(preview.reply_markup, "send").callback_data,
+        _photo_card(
+            BUYER_ID,
+            buyer,
+            preview.caption or "",
+            preview.photo if isinstance(preview.photo, str) else "file-stick",
+            _delivery_id(flow.api, preview),
+            preview.reply_markup,
+        ),
     )
     review = await flow.session.scalar(select(Review).where(Review.user_id == BUYER_ID))
     assert review is not None
@@ -564,6 +588,125 @@ async def test_submit_review_notifies_staff(flow, monkeypatch):
         (ADMIN_ID, staff[1][1], "photo", True),
     ]
     assert notices[0].body == staff[0][0].caption
+
+
+async def test_text_previews_and_only_send_creates_review(flow, monkeypatch):
+    """Текст не пишет отзыв в базу: сначала превью с кнопкой send, запись — по ней."""
+    preview = await _reach_preview(flow, monkeypatch)
+    buyer = _buyer()
+
+    assert await flow.session.scalar(select(Review.id)) is None
+    assert await flow.state(BUYER_ID).get_state() == ReviewForm.confirm.state
+    data = await flow.state(BUYER_ID).get_data()
+    assert data["rating"] == 5
+    assert data["text"] == "Отличная клюшка"
+    assert data["photo_file_ids"] == ["file-stick"]
+    assert preview.chat_id == BUYER_ID
+    assert preview.photo == "file-stick"
+    assert "Максим" in (preview.caption or "")
+    assert "Отличная клюшка" in (preview.caption or "")
+    assert _by_action(preview.reply_markup, "send").text == "✅ Отправить на публикацию"
+    assert [ReviewCB.unpack(item).action for row in _callbacks(preview.reply_markup) for item in row] == [
+        "send",
+        "home",
+    ]
+    assert not any(
+        isinstance(method, SendPhoto) and method.chat_id in {OWNER_ID, ADMIN_ID} for method in flow.api.calls
+    )
+    assert not any(isinstance(method, SendMessage) and method.text == _THANKS for method in flow.api.calls)
+
+    await flow.click(
+        buyer,
+        _by_action(preview.reply_markup, "send").callback_data,
+        _photo_card(
+            BUYER_ID,
+            buyer,
+            preview.caption or "",
+            "file-stick",
+            _delivery_id(flow.api, preview),
+            preview.reply_markup,
+        ),
+    )
+
+    review = await flow.session.scalar(select(Review).where(Review.user_id == BUYER_ID))
+    assert review is not None
+    assert review.status == "pending"
+    assert review.text == "Отличная клюшка"
+    assert await flow.state(BUYER_ID).get_state() is None
+    staff = [
+        method
+        for method in flow.api.calls
+        if isinstance(method, SendPhoto) and method.chat_id in {OWNER_ID, ADMIN_ID}
+    ]
+    assert [method.chat_id for method in staff] == [OWNER_ID, ADMIN_ID]
+    thanks = [call for call in _of(flow.api.calls, SendMessage) if call.text == _THANKS]
+    assert len(thanks) == 1
+    assert thanks[0].chat_id == BUYER_ID
+
+
+async def test_approved_review_shows_in_buyer_carousel(flow, monkeypatch):
+    """После публикации покупатель открывает «⭐ Отзывы» и сразу видит карточку."""
+    review = await _submit(flow, monkeypatch)
+    review_id = review.id
+    owner_card = next(
+        (method, message_id)
+        for method, message_id in flow.api.delivered
+        if isinstance(method, SendPhoto) and method.chat_id == OWNER_ID
+    )
+    method, message_id = owner_card
+    await flow.click(
+        _owner(),
+        _by_action(method.reply_markup, "approved").callback_data,
+        _photo_card(OWNER_ID, _owner(), method.caption, method.photo, message_id, method.reply_markup),
+    )
+    flow.session.expire_all()
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    assert stored.status == "approved"
+
+    before = len(flow.api.calls)
+    await flow.send(_buyer(), text=BTN_REVIEWS)
+    fresh = flow.api.calls[before:]
+    opened = _of(fresh, SendPhoto)
+    assert len(opened) == 1
+    assert opened[0].chat_id == BUYER_ID
+    assert opened[0].photo == "file-stick"
+    assert opened[0].caption == format_public_review(stored)
+    assert "Отличная клюшка" in (opened[0].caption or "")
+    assert _callbacks(opened[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 1))
+
+
+async def test_approval_stays_in_carousel_if_answer_fails(flow, monkeypatch):
+    """Ошибка callback.answer после решения не должна прятать уже сохранённый отзыв."""
+    review = await _submit(flow, monkeypatch)
+    review_id = review.id
+    method, message_id = next(
+        (sent, sent_id)
+        for sent, sent_id in flow.api.delivered
+        if isinstance(sent, SendPhoto) and sent.chat_id == OWNER_ID
+    )
+    flow.api.fail_answer = True
+    with pytest.raises(TelegramBadRequest):
+        await flow.click(
+            _owner(),
+            _by_action(method.reply_markup, "approved").callback_data,
+            _photo_card(OWNER_ID, _owner(), method.caption, method.photo, message_id, method.reply_markup),
+        )
+    # Как middleware: необработанная ошибка откатывает ещё открытую транзакцию.
+    await flow.session.rollback()
+    flow.session.expire_all()
+    stored = await ReviewRepository(flow.session).get_by_id(review_id)
+    assert stored is not None
+    assert stored.status == "approved"
+
+    flow.api.fail_answer = False
+    before = len(flow.api.calls)
+    await flow.send(_buyer(), text=BTN_REVIEWS)
+    opened = _of(flow.api.calls[before:], SendPhoto)
+    assert len(opened) == 1
+    assert opened[0].chat_id == BUYER_ID
+    assert opened[0].caption == format_public_review(stored)
+    assert _callbacks(opened[0].reply_markup) == _callbacks(reviews_carousel_kb(0, 1))
 
 
 @pytest.mark.parametrize("action", ["approved", "rejected"])
