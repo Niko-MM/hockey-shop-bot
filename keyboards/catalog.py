@@ -1,5 +1,6 @@
 """Кнопки витрины: вопрос, карточка товара, ссылка продавцу."""
 
+import logging
 from urllib.parse import quote
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -8,14 +9,29 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import settings
 from keyboards.callbacks import CatalogCB
 
+logger = logging.getLogger(__name__)
+
+# 100 — потолок inline-кнопок Telegram. 98 вариантов и отдельная «Назад» остаются внутри.
+_MAX_STEP_OPTIONS = 98
+
 
 def step_keyboard(options, step_key: str, back: bool = True) -> InlineKeyboardMarkup:
     """Кнопки одного вопроса. options — Option или пары (id, подпись).
 
     Нажатие несёт step_key и id варианта. «Назад» — шаг back.
+    В кнопки попадают первые 98 вариантов: дальше клавиатура Telegram не примет.
     """
+    shown = list(options)
+    if len(shown) > _MAX_STEP_OPTIONS:
+        logger.warning(
+            "Шаг %s: %s вариантов, в кнопки войдут первые %s",
+            step_key,
+            len(shown),
+            _MAX_STEP_OPTIONS,
+        )
+        shown = shown[:_MAX_STEP_OPTIONS]
     builder = InlineKeyboardBuilder()
-    for option in options:
+    for option in shown:
         option_id, title = _option(option)
         builder.button(
             text=title,

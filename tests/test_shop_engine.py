@@ -1,9 +1,11 @@
 """Перенос старых фото в model_photos выполняется один раз."""
 
+import pytest
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Session
 
-from db.shop_engine import _migrate_shop_schema
+from db.shop_engine import _enable_sqlite_fk, _migrate_shop_schema
 from db.shop_models import (
     AttributeValue,
     Brand,
@@ -88,3 +90,18 @@ def test_migrate_photos_once(tmp_path):
         assert _photos(engine) == []
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_connect_enables_wal_and_busy_timeout(tmp_path):
+    """Каждое соединение с базой магазина работает в WAL и ждёт блокировку 10 секунд."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'shop.db'}")
+    event.listen(engine.sync_engine, "connect", _enable_sqlite_fk)
+    try:
+        async with engine.connect() as connection:
+            journal_mode = (await connection.execute(text("PRAGMA journal_mode"))).scalar_one()
+            busy_timeout = (await connection.execute(text("PRAGMA busy_timeout"))).scalar_one()
+        assert journal_mode == "wal"
+        assert busy_timeout == 10000
+    finally:
+        await engine.dispose()

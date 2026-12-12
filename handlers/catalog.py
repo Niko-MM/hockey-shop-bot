@@ -183,15 +183,22 @@ async def _start_message(
 ) -> None:
     """Первый экран по Message. Два и больше снимка — альбом, затем текст с кнопками."""
     if photos and len(photos) >= 2:
-        sent = await message.bot.send_media_group(
-            message.chat.id,
-            [InputMediaPhoto(media=file_id) for file_id in photos],
-        )
+        try:
+            sent = await message.bot.send_media_group(
+                message.chat.id,
+                [InputMediaPhoto(media=file_id) for file_id in photos],
+            )
+        except TelegramBadRequest:
+            await message.answer(text, reply_markup=markup)
+            return
         await message.answer(text, reply_markup=markup)
         await state.update_data(album=[item.message_id for item in sent])
         return
     if photo:
-        await message.answer_photo(photo, caption=text, reply_markup=markup)
+        try:
+            await message.answer_photo(photo, caption=text, reply_markup=markup)
+        except TelegramBadRequest:
+            await message.answer(text, reply_markup=markup)
         return
     await message.answer(text, reply_markup=markup)
 
@@ -460,11 +467,15 @@ async def confirm_order(
         return
     # До первого запроса в базу: повторный тап видит reserving и не пишет вторую бронь.
     await state.update_data(stage="reserving")
-    items = await StockLoader().load(session, selection.section)
-    card = ProductCard.from_items(items, selection)
-    service = ReservationService(session)
-    customer = await service.customer_for(callback.from_user)
-    created = [] if customer is None else await service.reserve(selection, customer)
+    try:
+        items = await StockLoader().load(session, selection.section)
+        card = ProductCard.from_items(items, selection)
+        service = ReservationService(session)
+        customer = await service.customer_for(callback.from_user)
+        created = [] if customer is None else await service.reserve(selection, customer)
+    except Exception:
+        await state.update_data(stage="confirm")
+        raise
     if customer is None or not created:
         await session.commit()
         fresh = await StockLoader().load(session, selection.section)

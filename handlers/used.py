@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -55,7 +56,7 @@ from keyboards.menu import (
     repaired_grip_menu,
     repaired_kind_menu,
 )
-from repositories.orders import OrdersRepository
+from repositories.orders import OrdersRepository, UsedClose
 from services.order_code import allocate, order_code
 from services.order_notices import NoticeUpdater, closed_stamp
 from services.checkout import CheckoutText
@@ -202,11 +203,12 @@ async def preview_used(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(UsedStickForm.preview)
     await callback.answer()
     if callback.message:
-        await callback.message.answer_photo(
-            photos[0],
-            caption=_card_text(data, index=0, total=len(photos)),
-            reply_markup=_preview_keyboard(several=len(photos) > 1),
-        )
+        text = _card_text(data, index=0, total=len(photos))
+        markup = _preview_keyboard(several=len(photos) > 1)
+        try:
+            await callback.message.answer_photo(photos[0], caption=text, reply_markup=markup)
+        except TelegramBadRequest:
+            await callback.message.answer(text, reply_markup=markup)
 
 
 @router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action.in_({"used_prev", "used_next"})))
@@ -346,16 +348,20 @@ async def _publish_deck(bot, chat_id: int, state: FSMContext) -> None:
         return
     caption = _deck_caption(stick)
     photos = stick.photos[:10]
-    if len(photos) == 1:
-        sent = await bot.send_photo(chat_id, photos[0].file_id, caption=caption)
+    try:
+        if len(photos) == 1:
+            sent = await bot.send_photo(chat_id, photos[0].file_id, caption=caption)
+            album_ids = [sent.message_id]
+        else:
+            media = [
+                InputMediaPhoto(media=photo.file_id, caption=caption if index == 0 else None)
+                for index, photo in enumerate(photos)
+            ]
+            album = await bot.send_media_group(chat_id, media)
+            album_ids = [item.message_id for item in album]
+    except TelegramBadRequest:
+        sent = await bot.send_message(chat_id, caption)
         album_ids = [sent.message_id]
-    else:
-        media = [
-            InputMediaPhoto(media=photo.file_id, caption=caption if index == 0 else None)
-            for index, photo in enumerate(photos)
-        ]
-        album = await bot.send_media_group(chat_id, media)
-        album_ids = [item.message_id for item in album]
     await state.update_data(album_ids=album_ids)
 
 
@@ -484,12 +490,15 @@ async def _send_client_card(
         await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
         return True
     if len(photos) == 1:
-        await message.answer_photo(
-            photos[0].file_id,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-        )
+        try:
+            await message.answer_photo(
+                photos[0].file_id,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+        except TelegramBadRequest:
+            await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
         return True
     media = [
         InputMediaPhoto(
@@ -499,7 +508,11 @@ async def _send_client_card(
         )
         for index, photo in enumerate(photos)
     ]
-    await message.answer_media_group(media)
+    try:
+        await message.answer_media_group(media)
+    except TelegramBadRequest:
+        await message.answer(caption, reply_markup=reply_markup, parse_mode="HTML")
+        return True
     return False
 
 
@@ -558,14 +571,24 @@ async def _send_order(
             InputMediaPhoto(media=file_id, caption=card if index == 0 else None)
             for index, file_id in enumerate(file_ids[:10])
         ]
-        await bot.send_media_group(chat_id, media)
+        try:
+            await bot.send_media_group(chat_id, media)
+        except TelegramBadRequest:
+            sent = await bot.send_message(chat_id, card, reply_markup=buttons)
+            await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "text", card)
+            return
         sent = await bot.send_message(chat_id, "Продажа или отмена.", reply_markup=buttons)
         await _remember_notice(
             stick_id, order_id, chat_id, sent.message_id, "text", "Продажа или отмена."
         )
         return
     if file_ids:
-        sent = await bot.send_photo(chat_id, file_ids[0], caption=card, reply_markup=buttons)
+        try:
+            sent = await bot.send_photo(chat_id, file_ids[0], caption=card, reply_markup=buttons)
+        except TelegramBadRequest:
+            sent = await bot.send_message(chat_id, card, reply_markup=buttons)
+            await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "text", card)
+            return
         await _remember_notice(stick_id, order_id, chat_id, sent.message_id, "photo", card)
         return
     sent = await bot.send_message(chat_id, card, reply_markup=buttons)
@@ -658,13 +681,17 @@ async def deck_reserve_yes(message: Message, state: FSMContext) -> None:
         await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
 
 
-@router.message(F.text == BTN_DECK_EXIT)
+@router.message(F.text == BTN_DECK_EXIT, StateFilter("*"))
 async def deck_exit(message: Message, state: FSMContext) -> None:
+    """«Выйти» из колоды и со старой кнопки после рестарта.
+
+    MemoryStorage пуст, deck_stage нет, а кнопка ещё на экране телефона —
+    всё равно меню покупателя. Раньше такое нажатие проглатывалось.
+    """
     data = await state.get_data()
-    if data.get("deck_stage") not in {"kind", "grip", "deck", "confirm"}:
-        return
-    await _delete_deck(message.bot, message.chat.id, data)
-    await state.set_data({})
+    if data.get("deck_stage") in {"kind", "grip", "deck", "confirm"}:
+        await _delete_deck(message.bot, message.chat.id, data)
+    await state.clear()
     await message.answer(SWITCH_TEXT, reply_markup=buyer_menu())
 
 
@@ -737,27 +764,24 @@ async def _recent_used() -> list[tuple[int, str, str, str]]:
         return [(row.id, row.kind, row.grip, row.status) for row in rows]
 
 
-async def _apply_used_close(callback: CallbackQuery, session, order_id: int, *, sold: bool) -> bool:
-    """Закрывает waiting-заявку и ставит отметку на карточки. Сессию не коммитит."""
+async def _apply_used_close(
+    callback: CallbackQuery, session, order_id: int, *, sold: bool
+) -> UsedClose | None:
+    """Закрывает waiting-заявку. Сессию не коммитит. None — уже закрыто."""
     user = callback.from_user
     if user is None:
-        return False
+        return None
     closed = await OrdersRepository(session).close_used(order_id, sold=sold, closed_by=user.id)
     if closed.already_closed or closed.closed_at is None:
-        return False
-    actor_name = (user.full_name or "").strip() or str(user.id)
-    await NoticeUpdater(callback.bot).close(
-        closed.notices,
-        closed_stamp(sold, actor_name, closed.closed_at),
-    )
-    return True
+        return None
+    return closed
 
 
 @router.callback_query(ShopCB.filter(F.action.in_({"used_sale", "used_cancel"})))
 async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
     """Старые карточки: в кнопке номер клюшки, заявку ищем по нему."""
     user = callback.from_user
-    if not await _role_allows(user.id if user else None):
+    if user is None or not await _role_allows(user.id):
         await callback.answer("Только админ", show_alert=True)
         return
     sold = callback_data.action == "used_sale"
@@ -771,12 +795,19 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
             .order_by(UsedOrder.id.desc())
             .limit(1)
         )
-        if order_id is None or not await _apply_used_close(
-            callback, session, order_id, sold=sold
-        ):
+        closed = (
+            await _apply_used_close(callback, session, order_id, sold=sold)
+            if order_id is not None
+            else None
+        )
+        if closed is None or closed.closed_at is None:
             await callback.answer("Бронь уже закрыта", show_alert=True)
             return
+        actor_name = (user.full_name or "").strip() or str(user.id)
+        stamp = closed_stamp(sold, actor_name, closed.closed_at)
+        # До правок карточек: SQLite иначе держит запись на время сети.
         await session.commit()
+        await NoticeUpdater(callback.bot).close(closed.notices, stamp)
     await callback.answer("Подтвердил" if sold else "Отменил")
 
 
@@ -784,15 +815,20 @@ async def close_used(callback: CallbackQuery, callback_data: ShopCB) -> None:
 async def close_order(callback: CallbackQuery, callback_data: ShopCB) -> None:
     """Новые карточки: в кнопке номер заявки."""
     user = callback.from_user
-    if not await _role_allows(user.id if user else None):
+    if user is None or not await _role_allows(user.id):
         await callback.answer("Только админ", show_alert=True)
         return
     sold = callback_data.action == "uo_sale"
     async with shop_session_maker() as session:
-        if not await _apply_used_close(callback, session, callback_data.item_id, sold=sold):
+        closed = await _apply_used_close(callback, session, callback_data.item_id, sold=sold)
+        if closed is None or closed.closed_at is None:
             await callback.answer("Бронь уже закрыта", show_alert=True)
             return
+        actor_name = (user.full_name or "").strip() or str(user.id)
+        stamp = closed_stamp(sold, actor_name, closed.closed_at)
+        # До правок карточек: SQLite иначе держит запись на время сети.
         await session.commit()
+        await NoticeUpdater(callback.bot).close(closed.notices, stamp)
     await callback.answer("Подтвердил" if sold else "Отменил")
 
 
@@ -881,7 +917,12 @@ async def _send_journal_card(callback: CallbackQuery, stick: UsedStick, *, sale:
     if callback.message is None:
         return
     if stick.photos:
-        await callback.message.answer_photo(stick.photos[0].file_id, caption=caption, reply_markup=markup)
+        try:
+            await callback.message.answer_photo(
+                stick.photos[0].file_id, caption=caption, reply_markup=markup
+            )
+        except TelegramBadRequest:
+            await callback.message.answer(caption, reply_markup=markup)
         return
     await callback.message.answer(caption, reply_markup=markup)
 
@@ -982,6 +1023,7 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
             .order_by(UsedOrder.id.desc())
             .limit(1)
         )
+        notices = None
         if order is not None:
             order.status = UsedOrderStatus.RETURNED
             order.closed_at = datetime.now(timezone.utc)
@@ -991,11 +1033,13 @@ async def undo_sale(callback: CallbackQuery, callback_data: ShopCB) -> None:
                     select(UsedOrderNotice).where(UsedOrderNotice.order_id == order.id)
                 )
             ).all()
+        # До правок карточек: SQLite иначе держит запись на время сети.
+        await session.commit()
+        if notices is not None:
             await NoticeUpdater(callback.bot).close(
                 notices,
                 "✅ Заказ подтвержден\n↩️ Продажа отменена, клюшка в колоде",
             )
-        await session.commit()
     await callback.answer("Вернул в колоду")
     if callback.message:
         try:

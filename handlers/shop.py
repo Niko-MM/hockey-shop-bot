@@ -1,6 +1,7 @@
 """Меню покупателя и тема «Сообщение» канала. Каталог — в handlers.catalog."""
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
@@ -25,7 +26,10 @@ async def remember_direct_topic(message: Message) -> None:
     topic = message.direct_messages_topic
     if topic is None or topic.user is None or not settings.admin_chat:
         return
-    full = await message.bot.get_chat(message.chat.id)
+    try:
+        full = await message.bot.get_chat(message.chat.id)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        return
     parent = full.parent_chat
     channel_name = settings.admin_chat.lstrip("@").casefold()
     if parent is None or (parent.username or "").casefold() != channel_name:

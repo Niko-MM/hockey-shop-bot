@@ -1,4 +1,3 @@
-import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +22,8 @@ def _enable_sqlite_fk(dbapi_connection, _connection_record) -> None:
     """Включает связи между таблицами. Без этого SQLite не проверяет внешние ключи."""
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=10000")
+    cursor.execute("PRAGMA journal_mode=WAL")
     cursor.close()
 
 
@@ -34,10 +35,11 @@ shop_session_maker = async_sessionmaker(
 
 
 def _backup_shop_db() -> None:
-    """Снимок data/shop.db в data/backup перед первой миграцией истории импортов.
+    """Снимок data/shop.db в data/backup перед миграцией схемы.
 
-    Имя как у прежних копий: shop-ГГГГММДД-ЧЧММ.db. Повтор не нужен, если файла
-    базы нет, таблицы import_history уже есть или свежая копия не старше самой базы.
+    Имя как у прежних копий: shop-ГГГГММДД-ЧЧММ.db. Снимок нужен, если нет таблицы
+    import_history или колонки categories.archived_at. Повтор не нужен, если файла
+    базы нет, обе уже на месте или свежая копия не старше самой базы.
     """
     if not SHOP_DB_PATH.is_file():
         return
@@ -45,7 +47,8 @@ def _backup_shop_db() -> None:
         has_import_history = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_history'"
         ).fetchone()
-    if has_import_history:
+        category_columns = {row[1] for row in connection.execute("PRAGMA table_info(categories)")}
+    if has_import_history and "archived_at" in category_columns:
         return
     backup_dir = SHOP_DB_PATH.parent / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -59,7 +62,14 @@ def _backup_shop_db() -> None:
     target = backup_dir / f"shop-{stamp}.db"
     if target.exists():
         return
-    shutil.copy2(SHOP_DB_PATH, target)
+    # backup API, а не копия файла: иначе в снимок не попадут данные из shop.db-wal.
+    src = sqlite3.connect(SHOP_DB_PATH)
+    dst = sqlite3.connect(target)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
 
 
 def _migrate_shop_schema(sync_conn) -> None:
@@ -125,6 +135,8 @@ def _migrate_shop_schema(sync_conn) -> None:
         sync_conn.execute(
             text("UPDATE categories SET section = 'accessories' WHERE name = 'Аксессуары'")
         )
+    if "archived_at" not in category_columns:
+        sync_conn.execute(text("ALTER TABLE categories ADD COLUMN archived_at DATETIME"))
     columns = {column["name"] for column in inspect(sync_conn).get_columns("used_order_notices")}
     if "order_id" not in columns:
         sync_conn.execute(

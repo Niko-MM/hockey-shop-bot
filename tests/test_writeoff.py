@@ -44,6 +44,9 @@ pytestmark = pytest.mark.asyncio
         ("#0012", 12),
         ("0012", 12),
         ("12", 12),
+        ("#10000", 10000),
+        ("10000", 10000),
+        ("#010000", 10000),
         ("  #0012  ", 12),
         ("", None),
         ("   ", None),
@@ -259,6 +262,18 @@ async def test_find_waiting_order(shop_session):
     assert target.order_id == reservation.id
 
 
+async def test_find_waiting_order_past_four_digits(shop_session):
+    city, _category, _brand, model, customer = await _catalog(shop_session)
+    batch = await _batch(shop_session, city, model, remaining=1, signature="wide")
+    shop_session.add(_reserve(batch, customer, 1, order_no=10000))
+    await shop_session.flush()
+
+    target = await WriteoffRepository(shop_session).find(10000)
+
+    assert target is not None
+    assert target.kind == "order"
+
+
 async def test_find_batch_with_free_stock(shop_session):
     city, category, _brand, model, customer = await _catalog(shop_session)
     grip = await _attribute(shop_session, category.id, "Хват")
@@ -386,6 +401,63 @@ async def test_waiting_order_beats_batch_with_same_number(shop_session):
         photo_file_id=None,
         order_id=reservation.id,
     )
+
+
+async def test_find_exact_splits_order_and_batch_with_same_number(shop_session):
+    city, _sticks, brand, stick_model, customer = await _catalog(shop_session)
+    gloves = await shop_session.scalar(select(Category).where(Category.name == "Перчатки"))
+    assert gloves is not None
+    vapor = ProductModel(category_id=gloves.id, brand_id=brand.id, name="Vapor")
+    shop_session.add(vapor)
+    await shop_session.flush()
+    free_batch = await _batch(
+        shop_session,
+        city,
+        stick_model,
+        remaining=4,
+        signature="sticks",
+        price="10000.00",
+    )
+    order_batch = await _batch(
+        shop_session,
+        city,
+        vapor,
+        remaining=2,
+        signature="gloves",
+        price="15000.00",
+    )
+    reservation = _reserve(
+        order_batch,
+        customer,
+        1,
+        unit_price="15000.00",
+        order_no=free_batch.id,
+    )
+    shop_session.add(reservation)
+    await shop_session.flush()
+    repo = WriteoffRepository(shop_session)
+    number = free_batch.id
+
+    assert await repo.find_exact("batch", number) == WriteoffTarget(
+        kind="batch",
+        key=number,
+        title="Клюшки · Bauer · Hyperlite",
+        lines=(),
+        price=Decimal("10000.00"),
+        quantity=4,
+        photo_file_id=None,
+    )
+    assert await repo.find_exact("order", number) == WriteoffTarget(
+        kind="order",
+        key=number,
+        title="Перчатки · Bauer · Vapor",
+        lines=(),
+        price=Decimal("15000.00"),
+        quantity=1,
+        photo_file_id=None,
+        order_id=reservation.id,
+    )
+    assert await repo.find_exact("sale", number) is None
 
 
 async def test_unknown_number_is_none(shop_session):

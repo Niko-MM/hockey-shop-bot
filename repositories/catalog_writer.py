@@ -1,4 +1,7 @@
-"""Запись каталога из строки импорта: лист — снимок остатка города. Сессию не коммитит."""
+"""Запись каталога из строки импорта. Сессию не коммитит.
+
+upsert — снимок остатка города. add_supply — приход к партии той же цены.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +35,10 @@ class Change:
 
     created — партии этого варианта в городе ещё не было.
     Тогда old_qty и old_price равны нулю: сравнивать было не с чем.
+    batch_id — партия, куда записан лист.
+    siblings — соседние партии того же варианта в городе, у которых остаток
+    срезан до броней waiting: (batch_id, old_qty, new_qty, price).
+    Цена соседа не меняется, поэтому в кортеже она одна.
     """
 
     created: bool
@@ -39,6 +46,26 @@ class Change:
     new_qty: int
     old_price: int
     new_price: int
+    batch_id: int = 0
+    siblings: tuple[tuple[int, int, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class SupplyChange:
+    """Приход в партию одной цены. Другие партии этим вызовом не меняются.
+
+    created — партии с этой ценой в городе ещё не было.
+    Тогда old_qty равен нулю: остатка до прихода не было.
+    old_qty и new_qty — остаток до и после. added_qty — сколько штук пришло.
+    Цена не меняется, поэтому price одна.
+    """
+
+    batch_id: int
+    created: bool
+    added_qty: int
+    old_qty: int
+    new_qty: int
+    price: int
 
 
 class CategorySectionError(Exception):
@@ -54,7 +81,10 @@ class CategorySectionError(Exception):
 class CatalogWriter:
     """Находит или создаёт бренд, модель, вариант и партию города.
 
-    Повторный вызов перезаписывает остаток и цену, а не прибавляет штуки.
+    upsert перезаписывает остаток и цену выбранной партии, а не прибавляет штуки.
+    Соседние партии того же варианта в городе срезает до броней waiting.
+    add_supply прибавляет штуки к самой новой партии той же цены или заводит новую.
+    Остальные партии не меняет и ничего не обнуляет.
     """
 
     def __init__(self, session: AsyncSession, city: ShopCity) -> None:
@@ -66,6 +96,8 @@ class CatalogWriter:
 
         Сравнение через normalize_name: lower() в SQLite не меняет кириллицу,
         поэтому «шлемы» не совпало бы с «Шлемы» в SQL.
+        Архивные не отбрасывает: имя уникально, и создание второй строки
+        с тем же названием упало бы на UNIQUE.
         """
         key = normalize_name(name)
         rows = (
@@ -86,9 +118,12 @@ class CatalogWriter:
     ) -> Category:
         """Находит категорию или создаёт её с разделом и полями.
 
-        Поиск без регистра. Порядок кнопок и скрытие уже существующей категории не меняет.
+        Поиск без регистра, в том числе среди архивных. Порядок кнопок не меняет.
+        Скрытие живой категории не снимает. Архивную возвращает на витрину:
+        archived_at пустое, is_hidden False.
         Недостающие поля дописывает в конец, старые не двигает.
-        Раздел найденной категории не меняет: другой раздел — CategorySectionError.
+        Раздел найденной категории не меняет: другой раздел — CategorySectionError,
+        архив при этом не трогает.
         """
         category = await self.find_category(name)
         if category is None:
@@ -99,6 +134,10 @@ class CatalogWriter:
             await self._session.flush()
         elif category.section != section:
             raise CategorySectionError(category.name, category.section, section)
+        elif category.archived_at is not None:
+            category.archived_at = None
+            category.is_hidden = False
+            await self._session.flush()
 
         existing = {
             item.name: item
@@ -131,6 +170,91 @@ class CatalogWriter:
 
         Если штук на листе меньше, чем в бронях waiting, партию не трогает
         и возвращает RowError. Номера строки у писателя нет, поэтому row_num равен 0.
+        После записи соседние партии варианта в этом городе срезаются
+        до штук в бронях waiting. Пока целевая партия не записана, соседей не трогает.
+        """
+        resolved = await self._resolve_variant(row)
+        if isinstance(resolved, RowError):
+            return resolved
+        variant = resolved
+        batch, created = await self._batch(variant, row.price, row.quantity)
+        if created:
+            old_qty = 0
+            old_price = 0
+        else:
+            held = await self._waiting_pieces(batch.id)
+            if row.quantity < held:
+                return RowError(0, f"на листе {row.quantity} шт, в бронях {held}")
+
+            old_qty = batch.remaining_quantity
+            old_price = int(Decimal(batch.sell_price))
+            # Остаток не бывает больше прихода. Лист мог вырасти — поднимаем приход до него.
+            if row.quantity > batch.quantity_in:
+                batch.quantity_in = row.quantity
+            batch.remaining_quantity = row.quantity
+            batch.sell_price = Decimal(row.price)
+            await self._session.flush()
+
+        siblings = await self._cut_siblings(variant.id, batch.id)
+        return Change(
+            created=created,
+            old_qty=old_qty,
+            new_qty=row.quantity,
+            old_price=old_price,
+            new_price=row.price,
+            batch_id=batch.id,
+            siblings=siblings,
+        )
+
+    async def add_supply(self, row: ImportRow) -> SupplyChange | RowError:
+        """Прибавляет штуки к самой новой партии той же цены. Соседей не трогает.
+
+        Партия — (вариант, город, sell_price == row.price) с наибольшим id.
+        Нет такой — новая: приход и остаток равны количеству строки.
+        Приход и остаток найденной растут на это количество, цена остаётся.
+        """
+        resolved = await self._resolve_variant(row)
+        if isinstance(resolved, RowError):
+            return resolved
+
+        qty = row.quantity
+        batch = await self._supply_batch(resolved, row.price)
+        if batch is None:
+            batch = ShopBatch(
+                variant_id=resolved.id,
+                city_id=self._city.id,
+                sell_price=Decimal(row.price),
+                quantity_in=qty,
+                remaining_quantity=qty,
+            )
+            self._session.add(batch)
+            await self._session.flush()
+            return SupplyChange(
+                batch_id=batch.id,
+                created=True,
+                added_qty=qty,
+                old_qty=0,
+                new_qty=qty,
+                price=row.price,
+            )
+
+        old_qty = batch.remaining_quantity
+        batch.quantity_in += qty
+        batch.remaining_quantity += qty
+        await self._session.flush()
+        return SupplyChange(
+            batch_id=batch.id,
+            created=False,
+            added_qty=qty,
+            old_qty=old_qty,
+            new_qty=batch.remaining_quantity,
+            price=row.price,
+        )
+
+    async def _resolve_variant(self, row: ImportRow) -> Variant | RowError:
+        """Бренд, модель, значения и вариант строки — тот же путь, что у снимка.
+
+        Нет категории или поля — RowError, номер строки здесь неизвестен.
         """
         category = await self.find_category(row.category)
         if category is None:
@@ -150,37 +274,7 @@ class CatalogWriter:
                 return RowError(0, f"нет поля «{attr_name}»")
             value = await self._value(attribute, raw_value)
             pairs.append((attribute.id, value.id))
-
-        variant = await self._variant(model, pairs)
-        batch, created = await self._batch(variant, row.price, row.quantity)
-        if created:
-            return Change(
-                created=True,
-                old_qty=0,
-                new_qty=row.quantity,
-                old_price=0,
-                new_price=row.price,
-            )
-
-        held = await self._waiting_pieces(batch.id)
-        if row.quantity < held:
-            return RowError(0, f"на листе {row.quantity} шт, в бронях {held}")
-
-        old_qty = batch.remaining_quantity
-        old_price = int(Decimal(batch.sell_price))
-        # Остаток не бывает больше прихода. Лист мог вырасти — поднимаем приход до него.
-        if row.quantity > batch.quantity_in:
-            batch.quantity_in = row.quantity
-        batch.remaining_quantity = row.quantity
-        batch.sell_price = Decimal(row.price)
-        await self._session.flush()
-        return Change(
-            created=False,
-            old_qty=old_qty,
-            new_qty=row.quantity,
-            old_price=old_price,
-            new_price=row.price,
-        )
+        return await self._variant(model, pairs)
 
     async def _waiting_pieces(self, batch_id: int) -> int:
         """Сколько штук держат брони со статусом waiting. Проданные и отменённые не считаются."""
@@ -191,6 +285,39 @@ class CatalogWriter:
             )
         )
         return int(held or 0)
+
+    async def _cut_siblings(
+        self, variant_id: int, target_id: int
+    ) -> tuple[tuple[int, int, int, int], ...]:
+        """Срезает остаток соседних партий города до броней waiting.
+
+        Сосед — другая партия того же варианта. Цена и приход не меняются.
+        В кортеж попадают только те, чей остаток стал меньше:
+        batch_id, сколько было, сколько стало, цена.
+        """
+        others = (
+            await self._session.scalars(
+                select(ShopBatch)
+                .where(
+                    ShopBatch.variant_id == variant_id,
+                    ShopBatch.city_id == self._city.id,
+                    ShopBatch.id != target_id,
+                )
+                .order_by(ShopBatch.id)
+            )
+        ).all()
+        cut: list[tuple[int, int, int, int]] = []
+        for other in others:
+            held = await self._waiting_pieces(other.id)
+            new_qty = min(other.remaining_quantity, held)
+            if new_qty == other.remaining_quantity:
+                continue
+            old_qty = other.remaining_quantity
+            other.remaining_quantity = new_qty
+            cut.append((other.id, old_qty, new_qty, int(Decimal(other.sell_price))))
+        if cut:
+            await self._session.flush()
+        return tuple(cut)
 
     @staticmethod
     def variant_signature(pairs: list[tuple[int, int]]) -> str:
@@ -259,18 +386,28 @@ class CatalogWriter:
         price: int,
         quantity: int,
     ) -> tuple[ShopBatch, bool]:
-        """Одна партия на вариант и город. Существующую не меняет — снимок пишет upsert.
+        """Партия варианта в этом городе. Существующую не меняет — снимок пишет upsert.
 
+        Если партий несколько, берёт ту, у которой цена совпала с листом, иначе самую новую.
+        При нескольких партиях одной цены тоже берёт самую новую.
         Вторая величина — партия только что создана.
         """
-        existing = await self._session.scalar(
-            select(ShopBatch).where(
-                ShopBatch.variant_id == variant.id,
-                ShopBatch.city_id == self._city.id,
+        found = (
+            await self._session.scalars(
+                select(ShopBatch)
+                .where(
+                    ShopBatch.variant_id == variant.id,
+                    ShopBatch.city_id == self._city.id,
+                )
+                .order_by(ShopBatch.id.desc())
             )
-        )
-        if existing is not None:
-            return existing, False
+        ).all()
+        if found:
+            matched = next(
+                (item for item in found if int(Decimal(item.sell_price)) == price),
+                None,
+            )
+            return (found[0] if matched is None else matched), False
         batch = ShopBatch(
             variant_id=variant.id,
             city_id=self._city.id,
@@ -281,3 +418,17 @@ class CatalogWriter:
         self._session.add(batch)
         await self._session.flush()
         return batch, True
+
+    async def _supply_batch(self, variant: Variant, price: int) -> ShopBatch | None:
+        """Самая новая партия варианта в городе с ценой строки. Другая цена не подходит."""
+        found = (
+            await self._session.scalars(
+                select(ShopBatch)
+                .where(
+                    ShopBatch.variant_id == variant.id,
+                    ShopBatch.city_id == self._city.id,
+                )
+                .order_by(ShopBatch.id.desc())
+            )
+        ).all()
+        return next((item for item in found if int(Decimal(item.sell_price)) == price), None)

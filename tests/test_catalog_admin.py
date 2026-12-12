@@ -25,7 +25,6 @@ from repositories.catalog_admin import (
     CatalogAdmin,
     CategoryCard,
     CategoryInUseError,
-    CategoryProtectedError,
     CategoryView,
     ColorView,
     ModelView,
@@ -50,6 +49,7 @@ async def _linked(
     category: Category,
     *,
     remaining: int = 4,
+    attribute_name: str = "Размер",
 ) -> tuple[Brand, ProductModel, Variant, ShopBatch, int]:
     """Модель, вариант, значение поля и партия. Бронь не создаёт."""
     brand = Brand(name="Bauer")
@@ -65,7 +65,7 @@ async def _linked(
     attribute = await session.scalar(
         select(CategoryAttribute).where(
             CategoryAttribute.category_id == category.id,
-            CategoryAttribute.name == "Размер",
+            CategoryAttribute.name == attribute_name,
         )
     )
     assert attribute is not None
@@ -111,6 +111,48 @@ async def _remaining(session, batch_id: int) -> int:
     return int(remaining)
 
 
+async def _other_batch(
+    session,
+    category: Category,
+    city_id: int,
+    *,
+    remaining: int = 7,
+) -> ShopBatch:
+    """Партия другой категории в том же городе. По ней видно, что чужой остаток не меняется."""
+    brand = Brand(name="CCM")
+    session.add(brand)
+    await session.flush()
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Tacks")
+    session.add(model)
+    await session.flush()
+    variant = Variant(model_id=model.id, signature="o")
+    session.add(variant)
+    await session.flush()
+    batch = ShopBatch(
+        variant_id=variant.id,
+        city_id=city_id,
+        sell_price=Decimal("9000.00"),
+        quantity_in=remaining,
+        remaining_quantity=remaining,
+    )
+    session.add(batch)
+    await session.flush()
+    return batch
+
+
+async def _sticks_with_other(session):
+    """«Клюшки» с партией и партия «Нагрудников» в том же городе."""
+    sticks = await _category(session, "Клюшки")
+    other = await _category(session, "Нагрудники")
+    _brand, _model, _variant, batch, _value_id = await _linked(
+        session,
+        sticks,
+        attribute_name="Флекс",
+    )
+    other_batch = await _other_batch(session, other, batch.city_id)
+    return sticks, batch, other_batch
+
+
 async def _view(admin: CatalogAdmin, category_id: int) -> CategoryView:
     rows = await admin.categories()
     return next(row for row in rows if row.id == category_id)
@@ -133,8 +175,8 @@ async def test_delete_empty_category(shop_session):
     batch_id = batch.id
     admin = CatalogAdmin(shop_session)
 
-    await admin.delete_category(empty_id)
-    await admin.delete_category(stocked_id)
+    assert await admin.delete_category(empty_id) == "deleted"
+    assert await admin.delete_category(stocked_id) == "deleted"
 
     assert not await _present(shop_session, Category, empty_id)
     assert not await _present(shop_session, Category, stocked_id)
@@ -160,8 +202,8 @@ async def test_delete_empty_category(shop_session):
     assert int(stick_fields or 0) == 4
 
 
-async def test_delete_category_raises_when_reserved(shop_session):
-    """Отменённая бронь тоже держит партию: категорию не удаляем."""
+async def test_cancelled_reservation_archives(shop_session):
+    """Отменённая бронь — история: категорию архивируем, строку и бронь оставляем."""
     category = await _category(shop_session, "Щитки")
     _brand, model, variant, batch, value_id = await _linked(shop_session, category)
     customer = Customer(telegram_id=501, name="Иван")
@@ -182,20 +224,20 @@ async def test_delete_category_raises_when_reserved(shop_session):
         held_count=0,
     )
 
-    with pytest.raises(CategoryInUseError, match="Скрой") as caught:
-        await admin.delete_category(category.id)
+    assert await admin.delete_category(category.id) == "archived"
 
-    assert caught.value.category_id == category.id
-    assert await _present(shop_session, Category, category.id)
+    stored = await shop_session.get(Category, category.id)
+    assert stored is not None
+    assert stored.is_hidden is True
+    assert stored.archived_at is not None
     assert await _present(shop_session, ProductModel, model.id)
     assert await _present(shop_session, Variant, variant.id)
     assert await _present(shop_session, AttributeValue, value_id)
     assert await _present(shop_session, ShopBatch, batch.id)
     assert await _present(shop_session, ShopReservation, reservation.id)
-    hidden = await shop_session.scalar(
-        select(Category.is_hidden).where(Category.id == category.id)
-    )
-    assert hidden is False
+    assert await _remaining(shop_session, batch.id) == 0
+    assert await admin.category_card(category.id) is None
+    assert all(row.id != category.id for row in await admin.categories())
 
 
 async def test_set_hidden_keeps_products(shop_session):
@@ -314,11 +356,12 @@ async def test_empty_category_can_delete(shop_session):
         sold_count=0,
         can_delete=True,
         delete_block=None,
+        will_archive=False,
     )
 
 
-async def test_sold_reservation_blocks_delete(shop_session):
-    """Проданная бронь — история: удалить нельзя, в причине число броней."""
+async def test_sold_reservation_will_archive(shop_session):
+    """Проданная бронь не держит штуки: удалить можно, категория уйдёт в архив."""
     category = await _category(shop_session, "Щитки")
     _brand, model, _variant, batch, _value_id = await _linked(shop_session, category)
     customer = Customer(telegram_id=501, name="Иван")
@@ -343,24 +386,82 @@ async def test_sold_reservation_blocks_delete(shop_session):
         held_count=0,
         reservation_count=1,
         sold_count=1,
-        can_delete=False,
-        delete_block="есть история броней: 1 — только скрыть",
+        can_delete=True,
+        delete_block=None,
+        will_archive=True,
     )
 
 
-async def test_system_category_cannot_delete(shop_session):
-    """«Клюшки» системные: карточка без удаления, delete_category не стирает строку."""
-    category = await _category(shop_session, "Клюшки")
+async def test_delete_sticks_without_reservations(shop_session):
+    """«Клюшки» без броней стираются. Партия другой категории остаётся."""
+    sticks, batch, other_batch = await _sticks_with_other(shop_session)
     admin = CatalogAdmin(shop_session)
-    card = await admin.category_card(category.id)
+    card = await admin.category_card(sticks.id)
     assert card is not None
     assert card.is_system is True
+    assert card.can_delete is True
+    assert card.delete_block is None
+    assert card.will_archive is False
+
+    assert await admin.delete_category(sticks.id) == "deleted"
+
+    assert not await _present(shop_session, Category, sticks.id)
+    assert not await _present(shop_session, ShopBatch, batch.id)
+    assert await _remaining(shop_session, other_batch.id) == 7
+
+
+async def test_delete_sticks_with_sold_archives(shop_session):
+    """Проданная бронь на «Клюшках» уводит категорию в архив и обнуляет только её партии."""
+    sticks, batch, other_batch = await _sticks_with_other(shop_session)
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    reservation = _reserve(batch, customer, ReservationStatus.SOLD)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+
+    assert await admin.delete_category(sticks.id) == "archived"
+
+    stored = await shop_session.get(Category, sticks.id)
+    assert stored is not None
+    assert stored.is_hidden is True
+    assert stored.archived_at is not None
+    assert await _present(shop_session, ShopBatch, batch.id)
+    assert await _present(shop_session, ShopReservation, reservation.id)
+    assert await _remaining(shop_session, batch.id) == 0
+    assert await _remaining(shop_session, other_batch.id) == 7
+    assert await admin.category_card(sticks.id) is None
+    assert "Клюшки" not in [row.name for row in await admin.categories()]
+
+
+async def test_delete_sticks_with_waiting_raises(shop_session):
+    """Живая бронь на «Клюшках» запрещает удаление. Чужой остаток не меняется."""
+    sticks, batch, other_batch = await _sticks_with_other(shop_session)
+    customer = Customer(telegram_id=501, name="Иван")
+    shop_session.add(customer)
+    await shop_session.flush()
+    reservation = _reserve(batch, customer, ReservationStatus.WAITING)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    admin = CatalogAdmin(shop_session)
+    card = await admin.category_card(sticks.id)
+    assert card is not None
     assert card.can_delete is False
-    assert card.delete_block == "системная — только скрыть"
-    with pytest.raises(CategoryProtectedError, match="системная") as caught:
-        await admin.delete_category(category.id)
-    assert caught.value.category_id == category.id
-    assert await _present(shop_session, Category, category.id)
+    assert card.delete_block == "есть живые брони: 1"
+    assert card.will_archive is True
+
+    with pytest.raises(CategoryInUseError, match="есть живые брони: 1 — закрой их") as caught:
+        await admin.delete_category(sticks.id)
+
+    assert caught.value.category_id == sticks.id
+    stored = await shop_session.get(Category, sticks.id)
+    assert stored is not None
+    assert stored.is_hidden is False
+    assert stored.archived_at is None
+    assert await _present(shop_session, ShopReservation, reservation.id)
+    assert await _remaining(shop_session, batch.id) == 4
+    assert await _remaining(shop_session, other_batch.id) == 7
 
 
 async def test_delete_category_with_color_photo(shop_session):

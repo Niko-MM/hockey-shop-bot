@@ -1,7 +1,7 @@
 """Карусель, форма и модерация отзывов. Telegram не вызывается: сессия бота запоминает методы.
 
 Список «Заявки» у персонала идёт через роутер заявок в том же диспетчере.
-Колода б/у подключена сразу после отзывов, как в bot.py: иначе «‹», «›» и «Выйти» глотает она.
+Колода б/у подключена сразу после отзывов, как в bot.py: иначе «‹» и «›» глотает она.
 """
 
 import contextvars
@@ -1118,20 +1118,48 @@ async def test_buyer_cannot_moderate(flow, monkeypatch):
 
 
 async def test_deck_buttons_outside_reviews_are_ignored(flow):
-    """‹, › и «Выйти» без ленты отзывов этот роутер не забирает."""
+    """‹ и › без ленты никто не забирает. «Выйти» без состояния — меню покупателя.
+
+    Так бывает после рестарта: MemoryStorage пуст, а старая кнопка ещё на экране.
+    """
     buyer = _buyer()
     await flow.send(buyer, text=BTN_DECK_PREV)
     await flow.send(buyer, text=BTN_DECK_NEXT)
-    await flow.send(buyer, text=BTN_DECK_EXIT)
     assert flow.api.calls == []
     assert await flow.state(BUYER_ID).get_state() is None
+
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+    menu = _of(flow.api.calls, SendMessage)
+    assert len(menu) == 1
+    assert menu[0].text == SWITCH_TEXT
+    assert menu[0].chat_id == BUYER_ID
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await flow.state(BUYER_ID).get_state() is None
+
+
+async def test_exit_from_live_used_deck_drops_cards(flow):
+    """Живая колода: «Выйти» стирает карточки клюшек и открывает меню покупателя."""
+    buyer = _buyer()
+    ctx = flow.state(BUYER_ID)
+    await ctx.set_data({"deck_stage": "deck", "album_ids": [77, 78]})
+
+    await flow.send(buyer, text=BTN_DECK_EXIT)
+
+    deleted = {call.message_id for call in _of(flow.api.calls, DeleteMessage)}
+    assert deleted == {77, 78}
+    menu = _of(flow.api.calls, SendMessage)
+    assert len(menu) == 1
+    assert menu[0].text == SWITCH_TEXT
+    assert _reply_rows(menu[0].reply_markup) == _reply_rows(buyer_menu())
+    assert await ctx.get_state() is None
+    assert await ctx.get_data() == {}
 
 
 async def test_carousel_buttons_are_not_taken_by_used_deck(flow):
     """В порядке bot.py (отзывы, затем б/у) лента сама листается и закрывается.
 
-    Колода б/у слушает те же «‹», «›» и «Выйти» без состояния. Если она стоит
-    выше, страница не меняется и «Выйти» не возвращает меню покупателя.
+    Колода б/у слушает те же «‹» и «›» без состояния. Если она стоит выше,
+    страница не меняется.
     """
     assert _DP.sub_routers.index(reviews_router) < _DP.sub_routers.index(used_router)
     await _approved(flow.session, 1, "Старый", 3, "давний", "photo-old", OLDEST)

@@ -25,47 +25,26 @@ SYSTEM_CATEGORIES = ("Клюшки", "Вратарские клюшки", "Ак�
 
 
 async def seed_shop_categories(session: AsyncSession) -> None:
-    """Системные категории создаёт, если их нет. Остальные — только в пустую таблицу.
+    """Создаёт категории только если таблица categories пуста.
 
-    Скрытие и раздел уже существующих категорий не меняет.
+    Иначе ничего не делает: удалённые не восстанавливает,
+    атрибуты уже существующих не меняет.
     «Вратарские клюшки» при создании скрыты.
     """
     total = int(await session.scalar(select(func.count()).select_from(Category)) or 0)
-    rows = CATEGORIES if total == 0 else tuple(
-        row for row in CATEGORIES if row[0] in SYSTEM_CATEGORIES
-    )
-    next_position = 0
     if total:
-        max_position = await session.scalar(select(func.max(Category.position)))
-        next_position = 0 if max_position is None else int(max_position) + 1
+        return
 
-    for index, (name, section, attributes) in enumerate(rows):
-        category = await session.scalar(select(Category).where(Category.name == name))
-        if category is None:
-            position = index if total == 0 else next_position
-            if total:
-                next_position += 1
-            category = Category(
-                name=name,
-                position=position,
-                section=section,
-                is_hidden=name == "Вратарские клюшки",
-            )
-            session.add(category)
-            await session.flush()
-
-        existing = set(
-            (
-                await session.execute(
-                    select(CategoryAttribute.name).where(CategoryAttribute.category_id == category.id)
-                )
-            )
-            .scalars()
-            .all()
+    for index, (name, section, attributes) in enumerate(CATEGORIES):
+        category = Category(
+            name=name,
+            position=index,
+            section=section,
+            is_hidden=name == "Вратарские клюшки",
         )
+        session.add(category)
+        await session.flush()
         for attr_position, attr_name in enumerate(attributes):
-            if attr_name in existing:
-                continue
             session.add(
                 CategoryAttribute(
                     category_id=category.id,

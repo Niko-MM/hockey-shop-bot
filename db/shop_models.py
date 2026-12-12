@@ -58,6 +58,7 @@ class Category(ShopBase):
     """Тип товара: клюшки, перчатки, шлемы. position задаёт порядок кнопок.
 
     section — раздел витрины: sticks, gear или accessories. is_hidden прячет категорию от покупателя.
+    archived_at — когда категорию убрали в архив. Пустое значение значит, что она на витрине.
     """
 
     __tablename__ = "categories"
@@ -77,6 +78,7 @@ class Category(ShopBase):
         default="gear",
         server_default=text("'gear'"),
     )
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     attributes: Mapped[list["CategoryAttribute"]] = relationship(
         back_populates="category",

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import difflib
+from dataclasses import dataclass, field
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +31,7 @@ from services.import_schema import (
     SheetSchema,
     canonical_category,
 )
-from utils.sheet import iter_sheet_rows
+from utils.sheet import iter_sheet_rows, normalize_name
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,41 @@ class ImportPreview:
     zeroed_count: int
     errors: list[RowError]
     changes: list[str]
+    new_categories: list[str] = field(default_factory=list)
+    typo_hints: list[tuple[str, str]] = field(default_factory=list)
+
+
+async def category_warnings(
+    writer: CatalogWriter,
+    names: list[str],
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Новые имена листа и подсказки, если рядом есть активная категория.
+
+    Имя новое, когда find_category ничего не нашёл или нашёл архив.
+    Подсказка — (имя с листа, исходное имя активной категории):
+    одно ближайшее совпадение при сходстве не ниже 0.75.
+    """
+    active = (
+        await writer._session.scalars(
+            select(Category)
+            .where(Category.archived_at.is_(None))
+            .order_by(Category.position, Category.id)
+        )
+    ).all()
+    original_name = {normalize_name(category.name): category.name for category in active}
+    keys = [normalize_name(category.name) for category in active]
+
+    new_categories: list[str] = []
+    typo_hints: list[tuple[str, str]] = []
+    for name in names:
+        found = await writer.find_category(name)
+        if found is not None and found.archived_at is None:
+            continue
+        new_categories.append(name)
+        matches = difflib.get_close_matches(normalize_name(name), keys, n=1, cutoff=0.75)
+        if matches:
+            typo_hints.append((name, original_name[matches[0]]))
+    return new_categories, typo_hints
 
 
 # Подписи разделов, как в кабинете импорта.
@@ -88,6 +124,7 @@ class SheetImporter:
                 summary=_import_summary(result),
                 created_batch_ids=self._created_batch_ids,
                 updated_batches=self._updated_batches,
+                mode="sync",
             )
         return result
 
@@ -106,6 +143,11 @@ class SheetImporter:
         if error is not None:
             # Шапку прочитать не вышло — раздел не трогаем, иначе пустой файл обнулит склад.
             return ImportPreview(0, 0, 0, [RowError(1, error)], [])
+        if not rows:
+            # Одна шапка — снимок пустой, обнуление выкосило бы весь раздел.
+            return ImportPreview(
+                0, 0, 0, [RowError(1, "лист пустой: только заголовок — раздел не трогаю")], []
+            )
 
         parsed_rows = [
             (row_num, cells, self._schema.parse_row(row_num, cells))
@@ -121,6 +163,19 @@ class SheetImporter:
         seen: set[int] = set()
         # Вариант → номер строки, которую не записали. Обнуление этот вариант пропускает.
         protected: dict[int, int] = {}
+
+        # До ensure_category: после него опечатка уже лежит в базе и не считается новой.
+        category_names: list[str] = []
+        seen_categories: set[str] = set()
+        for _row_num, _cells, parsed in parsed_rows:
+            if isinstance(parsed, RowError):
+                continue
+            for row in parsed:
+                if row.category in seen_categories:
+                    continue
+                seen_categories.add(row.category)
+                category_names.append(row.category)
+        new_categories, typo_hints = await category_warnings(self._writer, category_names)
 
         for row_num, cells, parsed in parsed_rows:
             if isinstance(parsed, RowError):
@@ -155,11 +210,24 @@ class SheetImporter:
                     created += 1
                 elif _price_or_qty_changed(result):
                     updated += 1
-                await self._note_upsert(variant_id, result)
+                self._note_upsert(variant_id, result, changes, _row_label(row))
 
-        zeroed = await self._zero_missing(seen, protected, errors, changes)
+        if not seen and errors:
+            # Лист сломан целиком: пустой снимок нельзя считать «всё распродано».
+            errors.append(RowError(0, "ни одна строка не прочиталась — обнуление пропущено"))
+            zeroed = 0
+        else:
+            zeroed = await self._zero_missing(seen, protected, errors, changes)
         await self._session.flush()
-        return ImportPreview(created, updated, zeroed, errors, changes)
+        return ImportPreview(
+            created,
+            updated,
+            zeroed,
+            errors,
+            changes,
+            new_categories,
+            typo_hints,
+        )
 
     async def _protect_failed_row(
         self,
@@ -347,39 +415,64 @@ class SheetImporter:
             self._note_zero(batch.id, old_qty, old_price)
         return zeroed
 
-    async def _note_upsert(self, variant_id: int | None, result: Change) -> None:
-        """Новая партия — в created. У изменённой запоминаем остаток и цену до правки."""
+    def _note_upsert(
+        self,
+        variant_id: int | None,
+        result: Change,
+        changes: list[str],
+        label: str,
+    ) -> None:
+        """Новая партия — в created. У изменённой и у срезанных соседей помним остаток и цену.
+
+        batch_id берём из result: при нескольких партиях варианта запрос без
+        порядка вернёт не ту. Цена соседа не меняется, поэтому в снимке она
+        и до, и после, а в changes только штуки: «label: было → стало шт».
+        """
         if variant_id is None:
             return
-        batch_id = await self._session.scalar(
-            select(ShopBatch.id).where(
-                ShopBatch.variant_id == variant_id,
-                ShopBatch.city_id == self._city.id,
+        batch_id = result.batch_id
+        if batch_id and batch_id not in self._snapshot_ids:
+            if result.created:
+                self._created_batch_ids.append(batch_id)
+                self._snapshot_ids.add(batch_id)
+            elif result.old_qty != result.new_qty or result.old_price != result.new_price:
+                self._updated_batches.append(
+                    {
+                        "batch_id": batch_id,
+                        "old_qty": result.old_qty,
+                        "old_price": result.old_price,
+                        "new_qty": result.new_qty,
+                        "new_price": result.new_price,
+                    }
+                )
+                self._snapshot_ids.add(batch_id)
+        for sibling_id, old_qty, new_qty, price in result.siblings:
+            if sibling_id in self._snapshot_ids:
+                continue
+            self._updated_batches.append(
+                {
+                    "batch_id": sibling_id,
+                    "old_qty": old_qty,
+                    "old_price": price,
+                    "new_qty": new_qty,
+                    "new_price": price,
+                }
             )
-        )
-        if batch_id is None or batch_id in self._snapshot_ids:
-            return
-        if result.created:
-            self._created_batch_ids.append(batch_id)
-            self._snapshot_ids.add(batch_id)
-            return
-        if result.old_qty == result.new_qty and result.old_price == result.new_price:
+            self._snapshot_ids.add(sibling_id)
+            changes.append(f"{label}: {old_qty} → {new_qty} шт")
+
+    def _note_zero(self, batch_id: int, old_qty: int, old_price: int) -> None:
+        """Партия пропала с листа: было — остаток и цена, стало — 0 шт по той же цене."""
+        if batch_id in self._snapshot_ids:
             return
         self._updated_batches.append(
             {
                 "batch_id": batch_id,
-                "old_qty": result.old_qty,
-                "old_price": result.old_price,
+                "old_qty": old_qty,
+                "old_price": old_price,
+                "new_qty": 0,
+                "new_price": old_price,
             }
-        )
-        self._snapshot_ids.add(batch_id)
-
-    def _note_zero(self, batch_id: int, old_qty: int, old_price: int) -> None:
-        """Партия пропала с листа: в снимок кладём остаток и цену до обнуления."""
-        if batch_id in self._snapshot_ids:
-            return
-        self._updated_batches.append(
-            {"batch_id": batch_id, "old_qty": old_qty, "old_price": old_price}
         )
         self._snapshot_ids.add(batch_id)
 

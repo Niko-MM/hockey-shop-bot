@@ -1,9 +1,13 @@
 """Отзывы покупателя: Reply-лента опубликованных, форма нового отзыва и модерация.
 
-Лента — состояние ReviewBrowse.viewing. Стрелки «‹» и «›» и «Выйти» — те же
-подписи, что у колоды б/у, поэтому хендлеры ленты висят на состоянии: колода
-б/у забирает эти тексты первой и не должна получать чужое листание, если
-роутер отзывов когда-нибудь окажется выше.
+Лента — состояние ReviewBrowse.viewing. Стрелки «‹» и «›» — те же подписи,
+что у колоды б/у, поэтому листание висит на состоянии ленты и не забирает
+чужие нажатия.
+
+«Выйти» слушается в любом состоянии. Из ленты и черновика стираем кадры
+и открываем меню покупателя. Живую колоду б/у (deck_stage) не забираем:
+её выход стирает карточки клюшек. После рестарта MemoryStorage пуст,
+а старая кнопка ещё на экране — тогда тоже меню покупателя.
 
 Одно фото — подпись на снимке, два и больше — альбом, текст следующим
 сообщением. Id кадров, карточки и черновика лежат в FSM под ключом album
@@ -171,6 +175,13 @@ class ReviewForm(StatesGroup):
     photos = State()
     text = State()
     confirm = State()
+
+
+# «Выйти» из этих состояний стирает кадры отзыва. Пустое состояние после
+# рестарта MemoryStorage тоже наше: старая Reply-кнопка должна открыть меню.
+_REVIEW_EXIT_STATES = frozenset((ReviewBrowse.viewing.state, *ReviewForm.__state_names__))
+# Колода б/у не ставит State, этап лежит в данных. Её «Выйти» оставляем ей.
+_USED_DECK_STAGES = frozenset({"kind", "grip", "deck", "confirm"})
 
 
 class ModerationNotice:
@@ -839,9 +850,19 @@ async def review_next(message: Message, state: FSMContext, session: AsyncSession
     await _show_page(message, state, session, page + 1, total)
 
 
-@router.message(StateFilter(ReviewBrowse, ReviewForm), F.text == BTN_DECK_EXIT)
+async def _buyer_exit(message: Message, state: FSMContext) -> bool:
+    """Лента, черновик и пустая память после рестарта. Живую колоду б/у не берём."""
+    if message.text != BTN_DECK_EXIT:
+        return False
+    if await state.get_state() in _REVIEW_EXIT_STATES:
+        return True
+    data = await state.get_data()
+    return data.get("deck_stage") not in _USED_DECK_STAGES
+
+
+@router.message(F.text == BTN_DECK_EXIT, StateFilter("*"), _buyer_exit)
 async def review_exit(message: Message, state: FSMContext) -> None:
-    """«Выйти» из ленты и с любого шага черновика. Вне этих состояний кнопку не забираем."""
+    """«Выйти» из ленты, с черновика и со старой кнопки, когда память бота пустая."""
     data = await state.get_data()
     await _delete_album(message.bot, message.chat.id, data)
     await state.clear()
@@ -1076,8 +1097,12 @@ async def send_review(
         await _close_inline(callback.message)
         await _buyer_menu(callback.bot, chat_id)
         return
+    # Состояние снимаем до проверки pending: второй тап уже не попадёт в confirm.
+    # Данные черновика остаются — при отказе возвращаем экран подтверждения.
+    await state.set_state(None)
     if await ReviewRepository(session).has_pending(user.id):
         await callback.answer(_PENDING, show_alert=True)
+        await state.set_state(ReviewForm.confirm)
         return
     rating, photos, text = payload
     review = await ReviewRepository(session).create_review(
@@ -1194,6 +1219,7 @@ async def moderate_review(
     # Автору ничего не пишем: модератор только меняет статус и ставит штамп.
     await session.commit()
     await NoticeUpdater(callback.bot).close(moderation_notices(review_id), stamp)
+    _NOTICES.pop(review_id, None)
     # Карточки из памяти уже закрыты. Нажатое сообщение могло туда не попасть
     # после рестарта — тогда штамп ставится здесь. Повтор той же правки не ошибка.
     await _stamp_pressed(callback.message, stamp)

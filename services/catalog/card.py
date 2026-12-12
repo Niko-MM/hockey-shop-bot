@@ -81,6 +81,7 @@ class CardPresenter:
     С фото возвращаемся к вопросу без картинки — старое удаляется и уходит текст.
     Битый file_id (TelegramBadRequest, кроме «message is not modified») — тот же текст.
     Два и больше снимка уходят альбомом, текст с кнопками — следующим сообщением.
+    Битый альбом остаётся текстом без фото.
     """
 
     def __init__(self) -> None:
@@ -101,10 +102,12 @@ class CardPresenter:
         """Показывает шаг и возвращает id сообщений альбома.
 
         photos, если переданы, иначе один photo или пусто. album — id прошлого альбома.
-        2+ новых снимка: прошлый альбом и текущее сообщение удаляются (ошибка
-        delete_messages глотается), затем send_media_group и текст с кнопками.
+        2+ новых снимка: прошлый альбом удаляется (ошибка delete_messages глотается),
+        затем send_media_group. Успех — текущее сообщение удаляется, текст с кнопками
+        следом. TelegramBadRequest на альбоме — текст без фото, возврат ().
         Те же снимки, что уже стоят в этом чате, и album не пуст — только edit_text,
         без пересылки; возвращаются те же id. 0–1 фото — прежняя логика, возврат ().
+        Кэш снимков по чатам: перед записью длиннее 1000 вытесняется самый старый ключ.
         """
         await callback.answer()
         message = callback.message
@@ -118,14 +121,20 @@ class CardPresenter:
             return previous
         if len(file_ids) >= 2:
             await _drop_album(message, previous)
+            try:
+                sent = await message.bot.send_media_group(
+                    message.chat.id,
+                    [InputMediaPhoto(media=file_id) for file_id in file_ids],
+                )
+            except TelegramBadRequest:
+                await _show_single(message, text, markup, None)
+                return ()
             await _delete_quiet(message)
-            sent = await message.bot.send_media_group(
-                message.chat.id,
-                [InputMediaPhoto(media=file_id) for file_id in file_ids],
-            )
             await message.answer(text, reply_markup=markup)
             shown = tuple(item.message_id for item in sent)
             if chat_id is not None and shown:
+                if len(self._album_photos) > 1000:
+                    del self._album_photos[next(iter(self._album_photos))]
                 self._album_photos[chat_id] = file_ids
             return shown
         await _drop_album(message, previous)
@@ -226,9 +235,15 @@ async def _delete_quiet(message) -> None:
 
 
 async def _replace(message, text: str, markup, photo: str | None) -> None:
-    """Удаляет прежнее сообщение и присылает текст или фото в тот же чат."""
+    """Удаляет прежнее сообщение и присылает текст или фото в тот же чат.
+
+    Битый file_id на фото — тот же текст обычным сообщением.
+    """
     await _delete_quiet(message)
     if photo:
-        await message.answer_photo(photo, caption=text, reply_markup=markup)
+        try:
+            await message.answer_photo(photo, caption=text, reply_markup=markup)
+        except TelegramBadRequest:
+            await message.answer(text, reply_markup=markup)
         return
     await message.answer(text, reply_markup=markup)

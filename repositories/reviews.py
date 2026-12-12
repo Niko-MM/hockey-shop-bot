@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -100,19 +100,27 @@ class ReviewRepository:
         )
 
     async def moderate(self, review_id: int, status: str, moderator_id: int) -> Review | None:
-        """Ставит approved или rejected, пока отзыв ещё pending.
+        """Ставит approved или rejected одним UPDATE, пока отзыв ещё pending.
 
         Другой статус — ValueError. Нет строки или она уже не pending — None.
+        Повторная модерация не переписывает первое решение.
         """
         if status not in _MODERATE_STATUSES:
             raise ValueError(f"Неизвестный статус отзыва: {status}")
 
-        review = await self.get_by_id(review_id)
-        if review is None or review.status != _PENDING:
+        now = datetime.now(timezone.utc)
+        res = await self._session.execute(
+            update(Review)
+            .where(Review.id == review_id, Review.status == _PENDING)
+            .values(status=status, moderated_at=now, moderated_by=moderator_id)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
             return None
-
-        review.status = status
-        review.moderated_at = datetime.now(timezone.utc)
-        review.moderated_by = moderator_id
-        await self._session.flush()
-        return review
+        # UPDATE не синхронизирует сессию: уже загруженный отзыв иначе останется pending.
+        return await self._session.scalar(
+            select(Review)
+            .where(Review.id == review_id)
+            .options(selectinload(Review.photos))
+            .execution_options(populate_existing=True)
+        )

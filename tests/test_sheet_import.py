@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 
 import pytest
@@ -16,6 +17,7 @@ from db.shop_models import (
     Variant,
 )
 from repositories.catalog_writer import CatalogWriter
+from services.import_history import ImportHistoryService
 from services.import_schema import (
     AccessoriesSchema,
     GearSchema,
@@ -255,6 +257,18 @@ CCM,Jetspeed,правый,85,P28,чёрный,3,15000
 FLY_WHITE = "Bauer Flylite, Хват левый, Загиб P92, Флекс 70, Цвет белый"
 FLY_BLACK = "Bauer Flylite, Хват левый, Загиб P92, Флекс 70, Цвет чёрный"
 
+NOTHING_READ = "ни одна строка не прочиталась — обнуление пропущено"
+
+HEADER_ONLY = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+"""
+
+NO_BRAND = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+,Flylite,левый,70,P92,белый,2,9900
+,Jetspeed,правый,85,P28,чёрный,3,15000
+"""
+
 BLANK_MODEL = """\
 Категория,Фирма,Модель,Размер,Количество,Цена продажи
 Шлемы,Bauer,,L,1,abc
@@ -270,6 +284,33 @@ GEAR_FOREIGN_SECTION = """\
 Гамаши,Bauer,Pro,L,1,3000
 Перчатки,CCM,Tacks,10,2,7000
 """
+
+
+async def test_header_only_sheet_keeps_stock(shop_session):
+    city = await _seed(shop_session)
+    before_stock = await _stock(shop_session)
+
+    result = await _importer(shop_session, city).apply(HEADER_ONLY)
+
+    assert result == ImportPreview(
+        0, 0, 0, [RowError(1, "лист пустой: только заголовок — раздел не трогаю")], []
+    )
+    assert await _stock(shop_session) == before_stock
+
+
+async def test_sheet_without_brands_skips_zeroing(shop_session):
+    city = await _seed(shop_session)
+    before_stock = await _stock(shop_session)
+
+    result = await _importer(shop_session, city).apply(NO_BRAND)
+
+    assert result.created_count == 0
+    assert result.updated_count == 0
+    assert result.zeroed_count == 0
+    assert result.changes == []
+    assert len(result.errors) == 3
+    assert result.errors[-1] == RowError(0, NOTHING_READ)
+    assert await _stock(shop_session) == before_stock
 
 
 async def test_price_typo_keeps_every_variant_of_the_model(shop_session):
@@ -315,15 +356,15 @@ async def test_blank_model_price_typo_keeps_standard(shop_session):
 
     assert result.created_count == 0
     assert result.updated_count == 0
-    assert result.zeroed_count == 1
+    assert result.zeroed_count == 0
     assert result.errors == [
         RowError(2, "непонятная цена «abc»"),
-        RowError(2, "Bauer Стандарт, Размер L: не изменено: ошибка в строке 2"),
+        RowError(0, NOTHING_READ),
     ]
     assert await _stock(shop_session) == [
         ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
         ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
-        ("Шлемы", "gear", "Bauer", "Hyperlite", 0, 2, 14000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
         ("Шлемы", "gear", "Bauer", "Стандарт", 6, 6, 4000),
     ]
 
@@ -357,7 +398,7 @@ async def test_accessory_price_typo_keeps_existing_stock(shop_session):
     assert result.zeroed_count == 0
     assert result.errors == [
         RowError(2, "непонятная цена «триста»"),
-        RowError(2, "Howies Белая лента, Цвет Стандарт: не изменено: ошибка в строке 2"),
+        RowError(0, NOTHING_READ),
     ]
     assert await _stock(shop_session) == [
         ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
@@ -374,14 +415,15 @@ async def test_accessories_row_on_gear_sheet_keeps_sticks(shop_session):
 
     assert result.created_count == 0
     assert result.updated_count == 0
-    assert result.zeroed_count == 1
+    assert result.zeroed_count == 0
     assert result.errors == [
         RowError(2, "категория «Аксессуары» относится к другому разделу"),
+        RowError(0, NOTHING_READ),
     ]
     assert await _stock(shop_session) == [
         ("Клюшки", "sticks", "Bauer", "Flylite", 4, 4, 12990),
         ("Клюшки", "sticks", "CCM", "Jetspeed", 3, 3, 15000),
-        ("Шлемы", "gear", "Bauer", "Hyperlite", 0, 2, 14000),
+        ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
     ]
     section = await shop_session.scalar(
         select(Category.section).where(Category.name == "Аксессуары")
@@ -518,6 +560,36 @@ async def test_two_real_colors_of_one_model_import(shop_session):
     ]
 
 
+HELMET_TYPO = """\
+Категория,Фирма,Модель,Размер,Количество,Цена продажи
+Шлем,Bauer,Re-Akt,M,1,12000
+Шлем,CCM,Tacks,L,1,11000
+"""
+
+HELMET_KNOWN = """\
+Категория,Фирма,Модель,Размер,Количество,Цена продажи
+Шлемы,Bauer,Hyperlite,M,2,14000
+"""
+
+
+async def test_helmet_typo_is_new_and_hints_existing_helmets(shop_session):
+    city = await _seed(shop_session)
+
+    preview = await _gear_importer(shop_session, city).preview(HELMET_TYPO)
+
+    assert preview.new_categories == ["Шлем"]
+    assert preview.typo_hints == [("Шлем", "Шлемы")]
+
+
+async def test_known_category_has_no_warnings(shop_session):
+    city = await _seed(shop_session)
+
+    preview = await _gear_importer(shop_session, city).preview(HELMET_KNOWN)
+
+    assert preview.new_categories == []
+    assert preview.typo_hints == []
+
+
 async def test_color_remainder_rejected_when_same_row_has_real_color(shop_session):
     city = await _seed(shop_session)
 
@@ -532,3 +604,63 @@ async def test_color_remainder_rejected_when_same_row_has_real_color(shop_sessio
         ("Клюшки", "sticks", "CCM", "Jetspeed", 0, 3, 15000),
         ("Шлемы", "gear", "Bauer", "Hyperlite", 2, 2, 14000),
     ]
+
+
+TWO_FLY = """\
+Фирма,Модель,Хват,Флекс,Загиб,Цвет,Количество,Цена продажи
+Bauer,Flylite,левый,70,P92,белый,2,11000
+CCM,Jetspeed,правый,85,P28,чёрный,3,15000
+"""
+
+
+async def test_apply_two_batches_of_variant_histories_both_and_revert_restores_them(shop_session):
+    city = await _seed(shop_session)
+    fly = await _batch(shop_session, "Flylite")
+    newer = ShopBatch(
+        variant_id=fly.variant_id,
+        city_id=fly.city_id,
+        sell_price=Decimal(10000),
+        quantity_in=5,
+        remaining_quantity=5,
+    )
+    shop_session.add(newer)
+    await shop_session.flush()
+
+    result = await _importer(shop_session, city).apply(TWO_FLY, applied_by=11)
+
+    assert result.errors == []
+    assert result.changes == [
+        f"{FLY}: 5 → 2 шт, 10000 → 11000 ₽",
+        f"{FLY}: 4 → 0 шт",
+    ]
+    history = (await ImportHistoryService(shop_session).list_recent(limit=1))[0]
+    assert json.loads(history.snapshot_json)["updated_batches"] == [
+        {
+            "batch_id": newer.id,
+            "old_qty": 5,
+            "old_price": 10000,
+            "new_qty": 2,
+            "new_price": 11000,
+        },
+        {
+            "batch_id": fly.id,
+            "old_qty": 4,
+            "old_price": 12990,
+            "new_qty": 0,
+            "new_price": 12990,
+        },
+    ]
+    assert newer.remaining_quantity == 2
+    assert int(Decimal(newer.sell_price)) == 11000
+    assert fly.remaining_quantity == 0
+
+    reverted = await ImportHistoryService(shop_session).revert_import(history.id)
+
+    assert reverted["restored_batches"] == 2
+    assert reverted["deleted_batches"] == 0
+    assert newer.remaining_quantity == 5
+    assert int(Decimal(newer.sell_price)) == 10000
+    assert newer.quantity_in == 5
+    assert fly.remaining_quantity == 4
+    assert int(Decimal(fly.sell_price)) == 12990
+    assert fly.quantity_in == 4

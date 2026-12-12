@@ -100,6 +100,20 @@ class WriteoffRepository:
             return order
         return await self._find_batch(n)
 
+    async def find_exact(self, kind: str, key: int) -> WriteoffTarget | None:
+        """Цель одного вида: used, order или batch. Неизвестный вид — None.
+
+        Приоритет find() здесь не действует: заявка и партия с одним номером
+        ищутся отдельно.
+        """
+        if kind == "used":
+            return await self._find_used(key)
+        if kind == "order":
+            return await self._find_order(key)
+        if kind == "batch":
+            return await self._find_batch(key)
+        return None
+
     async def apply(self, kind: str, key: int, closed_by: int) -> WriteoffResult:
         """Списывает одну цель. Сессию не коммитит.
 

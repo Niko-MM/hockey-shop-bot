@@ -244,7 +244,6 @@ async def test_bad_photo_falls_back_to_text():
     assert message.calls == [
         ("delete",),
         ("answer_photo", "AgAC", "карточка", "kb"),
-        ("delete",),
         ("answer", "карточка", "kb"),
     ]
 
@@ -342,6 +341,33 @@ async def test_album_sends_group_then_text_with_buttons():
     assert (kind, chat_id) == ("send_media_group", 4)
     assert [item.media for item in media] == ["one", "two", "three"]
     assert all(item.caption is None for item in media)
+
+
+@pytest.mark.asyncio
+async def test_bad_album_falls_back_to_text():
+    """Битый file_id альбома — уходит текст с кнопками, id альбома нет."""
+
+    class _BadGroup(_Bot):
+        async def send_media_group(self, chat_id: int, media) -> list[_Outgoing]:
+            self.calls.append(("send_media_group", chat_id, media))
+            raise TelegramBadRequest(
+                method=SendMessage(chat_id=chat_id, text="альбом"),
+                message="Bad Request: wrong file identifier specified",
+            )
+
+    bot = _BadGroup()
+    message = _Message(bot=bot, chat_id=4, message_id=8)
+
+    returned = await CardPresenter().show(
+        _Callback(message), "карточка", "kb", photos=("one", "two")
+    )
+
+    assert returned == ()
+    kind, chat_id, media = bot.calls[0]
+    assert bot.calls[1:] == []
+    assert (kind, chat_id) == ("send_media_group", 4)
+    assert [item.media for item in media] == ["one", "two"]
+    assert message.calls == [("edit_text", "карточка", "kb")]
 
 
 @pytest.mark.asyncio

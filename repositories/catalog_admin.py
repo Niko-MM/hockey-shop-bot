@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy import and_, case, delete, distinct, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,33 +26,13 @@ from db.shop_seed import SYSTEM_CATEGORIES
 
 
 class CategoryInUseError(Exception):
-    """Партии категории есть в бронях. Удаление сломает внешние ключи истории."""
+    """Есть брони waiting. Пока их не закроют, категорию не удаляем и не архивируем."""
 
-    def __init__(self, category_id: int, category_name: str) -> None:
+    def __init__(self, category_id: int, category_name: str, waiting_count: int) -> None:
         self.category_id = category_id
         self.category_name = category_name
-        super().__init__(
-            f"Категорию «{category_name}» нельзя удалить: на неё есть брони. Скрой её."
-        )
-
-
-class CategoryProtectedError(Exception):
-    """Системную категорию нельзя удалить. Её можно только скрыть."""
-
-    def __init__(self, category_id: int, category_name: str) -> None:
-        self.category_id = category_id
-        self.category_name = category_name
-        super().__init__(
-            f"Категорию «{category_name}» нельзя удалить: системная — только скрыть."
-        )
-
-
-def _delete_block(is_system: bool, reservation_count: int) -> str | None:
-    if is_system:
-        return "системная — только скрыть"
-    if reservation_count:
-        return f"есть история броней: {reservation_count} — только скрыть"
-    return None
+        self.waiting_count = waiting_count
+        super().__init__(f"есть живые брони: {waiting_count} — закрой их")
 
 
 # В одном альбоме Telegram не больше 10 фото (send_media_group).
@@ -87,7 +68,8 @@ class CategoryView:
 class CategoryCard:
     """Карточка категории: остатки и можно ли её удалить.
 
-    delete_block пуст, когда can_delete.
+    can_delete — в waiting нет штук. delete_block пуст, когда can_delete.
+    will_archive — есть брони: удаление спрячет категорию, а не сотрёт её.
     """
 
     id: int
@@ -104,6 +86,7 @@ class CategoryCard:
     sold_count: int
     can_delete: bool
     delete_block: str | None
+    will_archive: bool
 
 
 @dataclass(frozen=True)
@@ -131,15 +114,22 @@ class ModelView:
 
 
 class CatalogAdmin:
-    """Скрытие, удаление категорий, обнуление остатков и снимки моделей. Сессию не коммитит."""
+    """Скрытие, удаление и архив категорий, обнуление остатков и снимки моделей.
+
+    Сессию не коммитит.
+    """
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
     async def categories(self) -> list[CategoryView]:
-        """Все категории в порядке кнопок, включая скрытые."""
+        """Категории не из архива, в порядке кнопок, включая скрытые."""
         rows = (
-            await self._session.scalars(select(Category).order_by(Category.position, Category.id))
+            await self._session.scalars(
+                select(Category)
+                .where(Category.archived_at.is_(None))
+                .order_by(Category.position, Category.id)
+            )
         ).all()
         model_counts = await self._model_counts()
         free_counts = await self._free_counts()
@@ -169,19 +159,24 @@ class CatalogAdmin:
         category.is_hidden = hidden
         await self._session.flush()
 
-    async def delete_category(self, category_id: int) -> None:
-        """Удаляет категорию и каскадно фото моделей и цветов, модели, варианты, значения и партии.
+    async def delete_category(self, category_id: int) -> str | None:
+        """Удаляет категорию или убирает её в архив.
 
-        Системная — CategoryProtectedError. Есть брони — CategoryInUseError, ничего не стирает.
-        Нет такой категории — ничего не делает.
+        Нет такой категории — None.
+        Есть брони waiting — CategoryInUseError, ничего не меняет.
+        Броней нет — стирает категорию и связанные строки, возвращает "deleted".
+        Только sold и cancelled — остаток партий 0, категория скрыта и в архиве,
+        возвращает "archived".
         """
         category = await self._session.get(Category, category_id)
         if category is None:
-            return
-        if category.name in SYSTEM_CATEGORIES:
-            raise CategoryProtectedError(category.id, category.name)
+            return None
+        waiting = await self._waiting_count(category_id)
+        if waiting:
+            raise CategoryInUseError(category.id, category.name, waiting)
         if await self._has_reservations(category_id):
-            raise CategoryInUseError(category.id, category.name)
+            await self._archive_category(category)
+            return "archived"
 
         model_ids = await self._ids(
             select(ProductModel.id).where(ProductModel.category_id == category_id)
@@ -238,11 +233,29 @@ class CatalogAdmin:
             )
         await self._session.execute(delete(Category).where(Category.id == category_id))
         await self._session.flush()
+        return "deleted"
+
+    async def _archive_category(self, category: Category) -> None:
+        """Прячет категорию с закрытой историей: остаток её партий 0, метка архива."""
+        await self._session.execute(
+            update(ShopBatch)
+            .where(
+                ShopBatch.variant_id.in_(
+                    select(Variant.id)
+                    .join(ProductModel, ProductModel.id == Variant.model_id)
+                    .where(ProductModel.category_id == category.id)
+                )
+            )
+            .values(remaining_quantity=0)
+        )
+        category.is_hidden = True
+        category.archived_at = datetime.now(timezone.utc)
+        await self._session.flush()
 
     async def category_card(self, category_id: int) -> CategoryCard | None:
-        """Сводка категории. Нет такой — None."""
+        """Сводка категории. Нет такой или она в архиве — None."""
         category = await self._session.get(Category, category_id)
-        if category is None:
+        if category is None or category.archived_at is not None:
             return None
         is_system = category.name in SYSTEM_CATEGORIES
         model_count = await self._count(
@@ -258,6 +271,8 @@ class CatalogAdmin:
             .where(ProductModel.category_id == category_id)
         )
         reservation_count, sold_count = await self._reservation_totals(category_id)
+        held_count = (await self._held_counts()).get(category_id, 0)
+        waiting_count = await self._waiting_count(category_id)
         return CategoryCard(
             id=category.id,
             name=category.name,
@@ -268,11 +283,12 @@ class CatalogAdmin:
             models_with_photo=models_with_photo,
             variant_count=variant_count,
             free_count=(await self._free_counts()).get(category_id, 0),
-            held_count=(await self._held_counts()).get(category_id, 0),
+            held_count=held_count,
             reservation_count=reservation_count,
             sold_count=sold_count,
-            can_delete=not is_system and reservation_count == 0,
-            delete_block=_delete_block(is_system, reservation_count),
+            can_delete=held_count == 0,
+            delete_block=None if held_count == 0 else f"есть живые брони: {waiting_count}",
+            will_archive=reservation_count > 0,
         )
 
     async def reset_stock(self, category_id: int) -> int:
@@ -513,8 +529,22 @@ class CatalogAdmin:
         ).all()
         return {category_id: int(count) for category_id, count in rows}
 
+    async def _waiting_count(self, category_id: int) -> int:
+        """Число броней waiting. Штуки внутри брони не складываем."""
+        return await self._count(
+            select(func.count())
+            .select_from(ShopReservation)
+            .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)
+            .join(Variant, Variant.id == ShopBatch.variant_id)
+            .join(ProductModel, ProductModel.id == Variant.model_id)
+            .where(
+                ProductModel.category_id == category_id,
+                ShopReservation.status == ReservationStatus.WAITING,
+            )
+        )
+
     async def _has_reservations(self, category_id: int) -> bool:
-        """Любой статус: waiting, sold и cancelled одинаково держат партию."""
+        """Есть бронь любого статуса: waiting, sold или cancelled."""
         reservation_id = await self._session.scalar(
             select(ShopReservation.id)
             .join(ShopBatch, ShopBatch.id == ShopReservation.batch_id)

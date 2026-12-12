@@ -69,11 +69,13 @@ def _orders_header(order_count: int, review_count: int) -> str:
 
 async def _orders_screen(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup | None]:
     views = await OrdersRepository(session).waiting()
-    pending_reviews = await ReviewRepository(session).list_pending(limit=_ORDERS_LIMIT)
+    reviews = ReviewRepository(session)
+    review_count = await reviews.count_pending()
+    pending_reviews = await reviews.list_pending(limit=_ORDERS_LIMIT)
     if not views and not pending_reviews:
         return "Заявок нет.", None
     markup = orders_list_keyboard(views[:_ORDERS_LIMIT], pending_reviews=pending_reviews)
-    return _orders_header(len(views), len(pending_reviews)), markup
+    return _orders_header(len(views), review_count), markup
 
 
 def _order_number(reservation: ShopReservation, view: OrderView | None) -> int:
@@ -90,10 +92,12 @@ def _card_text(reservation: ShopReservation, view: OrderView | None) -> str:
     lines = [f"{code} · ждёт {_age(created_at)}", ""]
     if view is not None:
         lines.extend([f"Покупатель: {view.customer_label}", "", view.title, ""])
+        quantity = view.quantity
         amount = view.amount
     else:
+        quantity = reservation.quantity
         amount = Decimal(reservation.unit_price) * reservation.quantity
-    lines.append(f"Количество: {reservation.quantity}")
+    lines.append(f"Количество: {quantity}")
     lines.append(f"Сумма: {format_money(amount)}")
     return "\n".join(lines)
 
@@ -137,6 +141,8 @@ def _clip(text: str) -> str:
 def _remember_review_album(chat_id: int, anchor_id: int, frame_ids: list[int]) -> None:
     if frame_ids:
         _REVIEW_ALBUMS[(chat_id, anchor_id)] = frame_ids
+        if len(_REVIEW_ALBUMS) > 200:
+            del _REVIEW_ALBUMS[next(iter(_REVIEW_ALBUMS))]
 
 
 async def _drop_review_album(bot: Bot, message: Message) -> None:
@@ -409,6 +415,8 @@ async def close_reservation(
         return
     actor_name = user.full_name.strip() or str(user.id)
     stamp = closed_stamp(sold, actor_name, res.closed_at)
+    # До правок карточек: SQLite иначе держит запись на время сети.
+    await session.commit()
     await NoticeUpdater(callback.bot).close(res.notices, stamp)
     await _stamp_pressed(callback.message, stamp)
     await callback.answer("Продано" if sold else "Отменил")

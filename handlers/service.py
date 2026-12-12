@@ -132,11 +132,14 @@ async def enter_writeoff_number(
     text = _card_text(target)
     markup = writeoff_confirm_keyboard(target.kind, target.key)
     if target.photo_file_id:
-        await message.answer_photo(
-            target.photo_file_id,
-            caption=_fit_caption(text),
-            reply_markup=markup,
-        )
+        try:
+            await message.answer_photo(
+                target.photo_file_id,
+                caption=_fit_caption(text),
+                reply_markup=markup,
+            )
+        except TelegramBadRequest:
+            await message.answer(text, reply_markup=markup)
         return
     await message.answer(text, reply_markup=markup)
 
@@ -147,13 +150,14 @@ async def confirm_writeoff(
     callback_data: ShopCB,
     session: AsyncSession,
 ) -> None:
-    """Актуальный вид ищем заново: свободная б/у могла уйти в бронь."""
+    """Вид с кнопки ищем заново: свободная б/у могла уйти в бронь."""
     user = callback.from_user
     if user is None:
         await callback.answer(_ALREADY, show_alert=True)
         return
     repo = WriteoffRepository(session)
-    target = await repo.find(callback_data.item_id)
+    kind = callback_data.action.removeprefix("wo_")
+    target = await repo.find_exact(kind, callback_data.item_id)
     if target is None:
         await callback.answer(_ALREADY, show_alert=True)
         return
@@ -161,6 +165,8 @@ async def confirm_writeoff(
     if not result.done:
         await callback.answer(_ALREADY, show_alert=True)
         return
+    # До правок карточек: SQLite иначе держит запись на время сети.
+    await session.commit()
     if result.closed_at is not None:
         await NoticeUpdater(callback.bot).close(
             result.notices,

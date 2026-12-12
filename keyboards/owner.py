@@ -1,7 +1,7 @@
 """Инлайн-клавиатуры кабинета владельца. Все колбэки — OwnerCB.
 
 action:
-menu — «« Кабинет» и «Отмена» импорта;
+menu — «« Кабинет»;
 cabinet — «« Кабинет» с экрана статистики;
 admins, import, categories — пункты кабинета;
 stats (item_id = 7 | 30 | 0) — период статистики; 0 — всё время;
@@ -111,7 +111,7 @@ def admins_keyboard(rows: Sequence[tuple[int, str]]) -> InlineKeyboardMarkup:
 
 
 def import_sections_keyboard() -> InlineKeyboardMarkup:
-    """Выбор листа и откат импорта. Ключ листа лежит в OwnerCB.extra."""
+    """Прямой выбор листа: импорт всегда поступление, без экрана режима. Ключ листа — в OwnerCB.extra."""
     builder = InlineKeyboardBuilder()
     for key, title in _SHEETS:
         builder.button(
@@ -128,10 +128,10 @@ def import_sections_keyboard() -> InlineKeyboardMarkup:
 
 
 def import_confirm_keyboard() -> InlineKeyboardMarkup:
-    """«Применить» подтверждает импорт, «Отмена» возвращает в кабинет."""
+    """«Подтвердить» применяет импорт, «Отменить» возвращает к выбору листа."""
     builder = InlineKeyboardBuilder()
-    builder.button(text="Применить", callback_data=OwnerCB(action="apply").pack())
-    builder.button(text="Отмена", callback_data=OwnerCB(action="menu").pack())
+    builder.button(text="❌ Отменить", callback_data=OwnerCB(action="import").pack())
+    builder.button(text="✅ Подтвердить", callback_data=OwnerCB(action="apply").pack())
     builder.adjust(2)
     return builder.as_markup()
 

@@ -105,17 +105,22 @@ async def test_deleted_non_system_category_is_not_restored(shop_session):
     assert await shop_session.scalar(select(Category).where(Category.name == "Нагрудники")) is None
 
 
-async def test_missing_system_category_is_created(shop_session):
-    """Системную категорию сид создаёт и в непустой таблице."""
-    accessories = await _category(shop_session, "Аксессуары")
-    await shop_session.delete(accessories)
+async def test_deleted_system_category_is_not_restored(shop_session):
+    """Удалили «Клюшки» — повторный сид их не возвращает."""
+    sticks = await _category(shop_session, "Клюшки")
+    attributes = (
+        await shop_session.scalars(
+            select(CategoryAttribute).where(CategoryAttribute.category_id == sticks.id)
+        )
+    ).all()
+    for attribute in attributes:
+        await shop_session.delete(attribute)
+    await shop_session.delete(sticks)
     await shop_session.flush()
 
     await seed_shop_categories(shop_session)
 
-    restored = await _category(shop_session, "Аксессуары")
-    assert restored.section == "accessories"
-    assert restored.is_hidden is False
+    assert await shop_session.scalar(select(Category).where(Category.name == "Клюшки")) is None
 
 
 async def test_shown_goalie_stays_visible(shop_session):

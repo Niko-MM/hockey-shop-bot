@@ -1,6 +1,8 @@
 """Кабинет владельца: админы, импорт каталога, категории, фото моделей и статистика."""
 
 import asyncio
+import json
+import time
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
@@ -20,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config import settings
 from db.shop_models import Brand, Category, ImportHistory, ProductModel, ShopAdmin, ShopCity
 from keyboards.callbacks import OwnerCB
-from keyboards.menu import BTN_CABINET
+from keyboards.menu import BTN_ADD_USED, BTN_CABINET, BTN_ORDERS, BTN_SERVICE
 from keyboards.owner import (
     admins_keyboard,
     cabinet_menu,
@@ -44,14 +46,14 @@ from repositories.catalog_admin import (
     CatalogAdmin,
     CategoryCard,
     CategoryInUseError,
-    CategoryProtectedError,
     CategoryView,
 )
 from repositories.catalog_writer import CatalogWriter
 from repositories.stats import StatsRepository, format_stats
 from services.import_history import ImportHistoryService
 from services.import_schema import AccessoriesSchema, GearSchema, SticksSchema
-from services.sheet_import import ImportPreview, SheetImporter
+from services.sheet_import import ImportPreview
+from services.supply_import import SupplyImporter
 from states.owner import AddAdmin, AttachPhoto, SheetImport
 from utils.access import IsOwner
 from utils.sheet import fetch_csv
@@ -61,6 +63,9 @@ _is_owner = IsOwner()
 router.message.filter(_is_owner)
 router.callback_query.filter(_is_owner)
 
+# Кнопки меню не глотаем: заявки, сервис и б/у живут в своих роутерах.
+_MENU = frozenset({BTN_CABINET, BTN_ORDERS, BTN_SERVICE, BTN_ADD_USED})
+
 _MAX_TELEGRAM_ID = 2**63 - 1
 _ASK_ADMIN = "Пришли числовой ID или перешли сообщение будущего админа."
 _SHEET_NOT_CONFIGURED = "Лист не настроен в .env"
@@ -69,9 +74,8 @@ _CATEGORY_LEGEND = (
     "🟢 видна · ⚪️ скрыта · ⚫️ видна, но без остатка — покупатель её не увидит"
 )
 _CATEGORY_NOTE = (
-    "Скрыть — товары, брони и история остаются, покупатель перестаёт видеть категорию; "
-    "вернуть — одной кнопкой. Удалить — стирает модели, остатки и фото навсегда; "
-    "можно только если по категории не было броней."
+    "Удалить — без истории продаж стирает навсегда; с историей — архивирует (скрыта, остаток 0). "
+    "Нельзя, пока есть живые брони."
 )
 _STICKS_HIDE_WARNING = "Покупатель увидит «Клюшки. Пока нет»."
 _PHOTO_PROMPT = "Пришли снимки (до 10), можно альбомом"
@@ -165,15 +169,22 @@ async def _catalog_city(session: AsyncSession) -> ShopCity | None:
     return await session.scalar(select(ShopCity).order_by(ShopCity.id).limit(1))
 
 
-def _import_report(title: str, preview: ImportPreview, *, applied: bool) -> str:
-    zero = "Обнулено" if applied else "Обнулится"
+def _import_report(title: str, preview: ImportPreview) -> str:
+    """Отчёт поступления: новые партии и пополнение, без обнуления склада."""
     lines = [
         title,
         "",
-        f"Новых: {preview.created_count}",
-        f"Обновлено: {preview.updated_count}",
-        f"{zero}: {preview.zeroed_count}",
+        f"Новых партий: {preview.created_count}",
+        f"Пополнено: {preview.updated_count}",
     ]
+    notes: list[str] = []
+    if preview.new_categories:
+        notes.append("🆕 Новые категории: " + ", ".join(preview.new_categories))
+    for raw, similar in preview.typo_hints:
+        notes.append(f"⚠️ Возможна опечатка: «{raw}» → «{similar}»?")
+    if notes:
+        lines.append("")
+        lines.extend(notes)
     if preview.errors:
         lines.append("")
         lines.append("Ошибки:")
@@ -198,14 +209,25 @@ def _format_import_time(value: datetime) -> str:
     return value.astimezone(settings.tz).strftime("%d.%m %H:%M")
 
 
+def _snapshot_mode(row: ImportHistory) -> str:
+    """mode из снимка. Пустая строка, если json битый или поля нет."""
+    try:
+        data = json.loads(row.snapshot_json)
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    mode = data.get("mode")
+    return mode if isinstance(mode, str) else ""
+
+
 def _import_history_text(rows: list[ImportHistory]) -> str:
-    """Кто и когда применил каждый из последних импортов."""
+    """Когда применили каждый из последних импортов."""
     lines = ["Последние импорты", ""]
     for row in rows:
         when = _format_import_time(row.created_at)
         status = " · ✅ Отменён" if row.reverted_at is not None else ""
         lines.append(f"{when} · {row.sheet_name}{status}")
-        lines.append(f"Применил: {row.applied_by}")
         if row.summary:
             lines.append(row.summary)
         lines.append("")
@@ -213,27 +235,40 @@ def _import_history_text(rows: list[ImportHistory]) -> str:
 
 
 def _import_revert_text(row: ImportHistory) -> str:
-    """Карточка перед откатом: время, лист, автор, сводка и предупреждение о бронях."""
+    """Карточка перед откатом: время, лист, сводка и что случится с остатком."""
     summary = row.summary or "—"
+    if _snapshot_mode(row) == "supply":
+        note = "Пришедшие штуки будут сняты; проданные и забронированные останутся."
+    else:
+        note = "Активные и ожидающие брони останутся нетронутыми."
     return "\n".join(
         (
             _format_import_time(row.created_at),
             f"Лист: {row.sheet_name}",
-            f"Применил: {row.applied_by}",
             f"Сводка: {summary}",
             "",
-            "Активные и ожидающие брони останутся нетронутыми.",
+            note,
         )
     )
 
 
-def _revert_done_text(restored_batches: int, protected_reservations: int) -> str:
+def _revert_done_text(
+    restored_batches: int,
+    protected_reservations: int,
+    *,
+    deleted_batches: int = 0,
+    shortfall: int = 0,
+) -> str:
     lines = [
         "Импорт отменён.",
         f"Партий восстановлено: {restored_batches}",
     ]
+    if deleted_batches > 0:
+        lines.append(f"Удалено пустых партий: {deleted_batches}")
     if protected_reservations > 0:
         lines.append(f"Живых броней защищено: {protected_reservations}")
+    if shortfall > 0:
+        lines.append(f"Не снято (уже продано/в брони): {shortfall}")
     return "\n".join(lines)
 
 
@@ -318,17 +353,18 @@ def _card_text(card: CategoryCard) -> str:
 
 
 def _delete_text(card: CategoryCard) -> str:
-    return "\n".join(
-        [
-            f"Удалить «{card.name}» навсегда?",
-            "",
-            "Пропадёт:",
-            f"моделей: {card.model_count}",
-            f"вариантов: {card.variant_count}",
-            f"штук: {card.free_count + card.held_count}",
-            f"фото: {card.models_with_photo}",
-        ]
-    )
+    lines = [
+        f"Удалить «{card.name}» навсегда?",
+        "",
+        "Пропадёт:",
+        f"моделей: {card.model_count}",
+        f"вариантов: {card.variant_count}",
+        f"штук: {card.free_count + card.held_count}",
+        f"фото: {card.models_with_photo}",
+    ]
+    if card.will_archive:
+        lines.extend(["", "Есть история продаж — категория уйдёт в архив."])
+    return "\n".join(lines)
 
 
 def _reset_text(card: CategoryCard) -> str:
@@ -592,7 +628,7 @@ async def ask_new_admin(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer(_ASK_ADMIN, show_alert=True)
 
 
-@router.message(AddAdmin.waiting)
+@router.message(AddAdmin.waiting, ~F.text.in_(_MENU))
 async def save_new_admin(
     message: Message,
     state: FSMContext,
@@ -688,10 +724,10 @@ async def preview_sheet(
         await _show_text(message, str(exc), import_sections_keyboard(), edit=True)
         return
     schema_cls, _gid_attr, title = _SECTIONS[section]
-    preview = await SheetImporter(schema_cls(gid), CatalogWriter(session, city)).preview(csv_text)
+    preview = await SupplyImporter(schema_cls(gid), CatalogWriter(session, city)).preview(csv_text)
     await state.set_state(SheetImport.confirm)
-    await state.update_data(section=section, csv_text=csv_text)
-    text = _import_report(f"Превью · {title}", preview, applied=False)
+    await state.update_data(section=section, csv_text=csv_text, previewed_at=time.time())
+    text = _import_report(f"Превью · 📥 Поступление · {title}", preview)
     await _show_text(message, text, import_confirm_keyboard(), edit=True)
 
 
@@ -702,35 +738,39 @@ async def apply_sheet(
     session: AsyncSession,
 ) -> None:
     data = await state.get_data()
+    await state.clear()
     section = data.get("section")
     csv_text = data.get("csv_text")
     saved = isinstance(section, str) and section in _SECTIONS and isinstance(csv_text, str) and bool(csv_text)
     if not saved:
-        await state.clear()
         await callback.answer("Сначала выбери лист.", show_alert=True)
+        message = callback.message
+        if isinstance(message, Message):
+            await _show_text(message, "Импорт", import_sections_keyboard(), edit=True)
+        return
+    if time.time() - data.get("previewed_at", 0) > 900:
+        await callback.answer("Превью устарело, открой лист заново", show_alert=True)
         message = callback.message
         if isinstance(message, Message):
             await _show_text(message, "Импорт", import_sections_keyboard(), edit=True)
         return
     gid = _sheet_ready(section)
     if gid is None:
-        await state.clear()
         await callback.answer(_SHEET_NOT_CONFIGURED, show_alert=True)
         return
     city = await _catalog_city(session)
     if city is None:
-        await state.clear()
         await callback.answer("В базе нет города.", show_alert=True)
         return
     await callback.answer()
     schema_cls, _gid_attr, title = _SECTIONS[section]
-    importer = SheetImporter(schema_cls(gid), CatalogWriter(session, city))
+    importer = SupplyImporter(schema_cls(gid), CatalogWriter(session, city))
     result = await importer.apply(csv_text, applied_by=callback.from_user.id)
-    await state.clear()
+    await session.commit()
     message = callback.message
     if not isinstance(message, Message):
         return
-    text = _import_report(f"Готово · {title}", result, applied=True)
+    text = _import_report(f"Применено · 📥 Поступление · {title}", result)
     await _show_text(message, text, cabinet_menu(), edit=True)
 
 
@@ -796,12 +836,18 @@ async def revert_import_history(
     except ValueError as exc:
         await callback.answer(str(exc), show_alert=True)
         return
+    await session.commit()
     await state.clear()
     await callback.answer()
     message = callback.message
     if not isinstance(message, Message):
         return
-    text = _revert_done_text(result["restored_batches"], result["protected_reservations"])
+    text = _revert_done_text(
+        result["restored_batches"],
+        result["protected_reservations"],
+        deleted_batches=result["deleted_batches"],
+        shortfall=result["shortfall"],
+    )
     await _show_text(message, text, import_sections_keyboard(), edit=True)
 
 
@@ -918,8 +964,8 @@ async def confirm_delete_category(
     await state.clear()
     message = callback.message
     try:
-        await CatalogAdmin(session).delete_category(callback_data.item_id)
-    except (CategoryInUseError, CategoryProtectedError) as exc:
+        outcome = await CatalogAdmin(session).delete_category(callback_data.item_id)
+    except CategoryInUseError as exc:
         if not isinstance(message, Message):
             await callback.answer(str(exc), show_alert=True)
             return
@@ -932,7 +978,7 @@ async def confirm_delete_category(
         text, markup = _card_view(card)
         await _show_text(message, f"{exc}\n\n{text}", markup, edit=True)
         return
-    await callback.answer("Удалил")
+    await callback.answer("В архиве" if outcome == "archived" else "Удалил")
     if not isinstance(message, Message):
         return
     text, markup = await _categories_view(session)
@@ -1158,6 +1204,6 @@ async def save_model_photo(
     await _reply_saved(message, model_id, value_id, before, total)
 
 
-@router.message(AttachPhoto.photo)
+@router.message(AttachPhoto.photo, ~F.text.in_(_MENU))
 async def photo_required(message: Message) -> None:
     await message.answer(_PHOTO_PROMPT)
