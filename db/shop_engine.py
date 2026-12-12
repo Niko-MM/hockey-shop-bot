@@ -1,3 +1,6 @@
+import shutil
+import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import event, inspect, text
@@ -30,8 +33,40 @@ shop_session_maker = async_sessionmaker(
 )
 
 
+def _backup_shop_db() -> None:
+    """Снимок data/shop.db в data/backup перед первой миграцией отзывов.
+
+    Имя как у прежних копий: shop-ГГГГММДД-ЧЧММ.db. Повтор не нужен, если файла
+    базы нет, таблицы reviews уже есть или свежая копия не старше самой базы.
+    """
+    if not SHOP_DB_PATH.is_file():
+        return
+    with sqlite3.connect(SHOP_DB_PATH) as connection:
+        has_reviews = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reviews'"
+        ).fetchone()
+    if has_reviews:
+        return
+    backup_dir = SHOP_DB_PATH.parent / "backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    source_mtime = SHOP_DB_PATH.stat().st_mtime
+    if any(
+        path.is_file() and path.stat().st_mtime >= source_mtime
+        for path in backup_dir.glob("shop-*.db")
+    ):
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    target = backup_dir / f"shop-{stamp}.db"
+    if target.exists():
+        return
+    shutil.copy2(SHOP_DB_PATH, target)
+
+
 def _migrate_shop_schema(sync_conn) -> None:
-    """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет."""
+    """Повторный запуск безопасен: колонки и заявки добавляет, только если их ещё нет.
+
+    Таблицы reviews и review_photos создаёт create_all (CREATE TABLE IF NOT EXISTS).
+    """
     # Таблицы ещё нет — фото переносим один раз. Иначе очищенные снимки вернулись бы.
     fresh = not inspect(sync_conn).has_table("model_photos")
     # Покупателей копируем один раз, чтобы список не был пустым. Повтор не возвращает удалённых.
@@ -182,6 +217,7 @@ def _migrate_shop_schema(sync_conn) -> None:
 async def init_shop_db() -> None:
     """Создаёт data/shop.db, таблицы и категории. Повторный запуск не затирает уже введённые товары."""
     SHOP_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _backup_shop_db()
     async with shop_engine.begin() as connection:
         await connection.run_sync(_migrate_shop_schema)
     async with shop_session_maker() as session:
