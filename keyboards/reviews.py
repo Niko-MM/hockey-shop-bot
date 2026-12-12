@@ -21,6 +21,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
 from db.shop_models import Review
+from keyboards.callbacks import ShopCB
 
 _HOME = "🏠 В главное меню"
 
@@ -107,8 +108,15 @@ def review_confirm_kb() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def review_moderation_kb(review_id: int) -> InlineKeyboardMarkup:
-    """«Опубликовать» и «Отклонить» на карточке модерации. Кнопки в один ряд, как у заявки."""
+def review_moderation_kb(
+    review_id: int,
+    back_to_orders: bool = False,
+) -> InlineKeyboardMarkup:
+    """«Опубликовать» и «Отклонить» на карточке модерации. Кнопки в один ряд, как у заявки.
+
+    back_to_orders=True добавляет нижний ряд « Заявки» — тот же текст и
+    ShopCB(action="orders"), что у карточки из списка заявок.
+    """
     builder = InlineKeyboardBuilder()
     builder.button(
         text="✅ Опубликовать",
@@ -118,7 +126,14 @@ def review_moderation_kb(review_id: int) -> InlineKeyboardMarkup:
         text="❌ Отклонить",
         callback_data=ReviewCB(action="rejected", item_id=review_id).pack(),
     )
-    builder.adjust(2)
+    if not back_to_orders:
+        builder.adjust(2)
+        return builder.as_markup()
+    builder.button(
+        text="« Заявки",
+        callback_data=ShopCB(action="orders").pack(),
+    )
+    builder.adjust(2, 1)
     return builder.as_markup()
 
 
