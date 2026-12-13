@@ -2,7 +2,6 @@ import asyncio
 import html
 import random
 from datetime import datetime, timezone
-from decimal import Decimal
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -31,7 +30,7 @@ from db.shop_models import (
 )
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
-from keyboards.used import used_photos_step_kb, used_preview_kb, used_text_step_kb
+from keyboards.used import used_photos_step_kb, used_preview_kb, used_saved_kb, used_text_step_kb
 from keyboards.menu import (
     BTN_DECK_EXIT,
     BTN_DECK_NEXT,
@@ -60,11 +59,18 @@ from keyboards.menu import (
     repaired_kind_menu,
 )
 from repositories.orders import OrdersRepository, UsedClose
-from services.order_code import allocate, order_code
+from repositories.used import UsedStickRepository
+from services.order_code import order_code
 from services.order_notices import NoticeUpdater, closed_stamp
 from services.checkout import CheckoutText
 from services.notify import StaffNotifier
-from services.used_card import ALBUM_LIMIT, DESCRIPTION_LIMIT, merge_photos
+from services.used_card import (
+    ALBUM_LIMIT,
+    DESCRIPTION_LIMIT,
+    merge_photos,
+    price_from_description,
+    saved_card_text,
+)
 from states.used import UsedStickForm
 from utils.access import IsStaff, Role, RoleResolver
 
@@ -111,12 +117,15 @@ def _card_text(data: dict, *, index: int, total: int) -> str:
     return "\n".join(lines)
 
 
-async def begin_used(message: Message, state: FSMContext) -> None:
+async def begin_used(message: Message, state: FSMContext, *, edit: bool = True) -> None:
     await state.set_state(UsedStickForm.kind)
     text = "Б/у клюшка. Полевая или вратарская?"
     markup = _choice_keyboard(
         [("used_player", "Полевая"), ("used_goalie", "Вратарская")],
     )
+    if not edit:
+        await message.answer(text, reply_markup=markup)
+        return
     try:
         await message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest:
@@ -340,6 +349,25 @@ async def preview_ignores_photo(message: Message) -> None:
     await message.answer("Чтобы добавить фото, нажми «➕ Добавить ещё фото» на карточке.")
 
 
+async def _close_preview(message: Message, text: str, *, append: bool) -> None:
+    """Снимает кнопки предпросмотра: подпись, затем текст, затем только клавиатуру."""
+    if append:
+        current = message.caption or message.text or ""
+        body = f"{current}\n\n{text}" if current else text
+    else:
+        body = text
+    try:
+        await message.edit_caption(caption=body, reply_markup=None)
+    except TelegramBadRequest:
+        try:
+            await message.edit_text(body, reply_markup=None)
+        except TelegramBadRequest:
+            try:
+                await message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+
+
 @router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action == "used_ok"))
 async def save_used(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
@@ -350,31 +378,42 @@ async def save_used(callback: CallbackQuery, state: FSMContext) -> None:
     if not photos or kind not in KIND_LABELS or grip not in GRIP_LABELS or not description:
         await callback.answer("Карточка не собрана", show_alert=True)
         return
+    # Состояние снимаем до записи: повторный тап уже не попадёт в этот хендлер, данные ещё на месте.
+    await state.set_state(None)
     index = int(data.get("photo_index") or 0) % len(photos)
-    photos = photos[index:] + photos[:index]
+    photos = [str(file_id) for file_id in photos[index:] + photos[:index]]
+    description = str(description)
+    price = price_from_description(description)
     async with shop_session_maker() as session:
-        stick = UsedStick(
-            id=await allocate(session, "used"),
+        stick = await UsedStickRepository(session).create(
             kind=str(kind),
             grip=str(grip),
-            price=Decimal("0"),
-            description=str(description),
-            status=UsedStickStatus.AVAILABLE,
+            description=description,
+            photos=photos,
+            created_by=callback.from_user.id if callback.from_user else None,
+            price=price,
         )
-        session.add(stick)
-        await session.flush()
-        for position, file_id in enumerate(photos):
-            session.add(UsedPhoto(stick_id=stick.id, file_id=str(file_id), position=position))
-        await session.commit()
         stick_id = stick.id
+        await session.commit()
     await state.clear()
-    await callback.answer()
+    await callback.answer("Сохранено")
     if callback.message:
-        await callback.message.edit_caption(
-            caption=f"{callback.message.caption}\n\nВ колоде. Номер {order_code(stick_id)}.",
-            reply_markup=None,
+        await _close_preview(
+            callback.message,
+            f"В колоде. Номер {order_code(stick_id)}.",
+            append=True,
         )
-        await callback.message.answer("Сохранил.", reply_markup=await _reply_menu(callback.from_user))
+        await callback.message.answer(
+            saved_card_text(
+                stick_id=stick_id,
+                kind_label=KIND_LABELS[kind],
+                grip_label=GRIP_LABELS[grip],
+                description=description,
+                price=price,
+                photo_count=len(photos),
+            ),
+            reply_markup=used_saved_kb(),
+        )
 
 
 @router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action == "used_no"))
@@ -382,8 +421,24 @@ async def cancel_used(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await callback.answer()
     if callback.message:
-        await callback.message.edit_caption(caption="Отменил. В колоду не клал.", reply_markup=None)
+        await _close_preview(callback.message, "Отменил. В колоду не клал.", append=False)
         await callback.message.answer(SWITCH_TEXT, reply_markup=await _reply_menu(callback.from_user))
+
+
+@router.callback_query(ShopCB.filter(F.action == "used_more"))
+async def used_more(callback: CallbackQuery, state: FSMContext) -> None:
+    """Ещё одна б/у с карточки «сохранено». Новая форма — отдельным сообщением."""
+    if not await _staff_user(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await callback.answer()
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        await begin_used(callback.message, state, edit=False)
 
 
 async def _swap_status(session, stick_id: int, old: str, new: str) -> bool:
