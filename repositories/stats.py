@@ -417,30 +417,42 @@ def _from(column: Any, since: datetime | None) -> list[Any]:
 
 
 def format_stats(summary: StatsSummary, period_label: str) -> str:
-    """Текст отчёта: пользователи и воронка.
+    """Текст отчёта: пользователи, воронка и ремонтные клюшки.
 
     Доли: оформившие от активных, повторные от оформивших,
     продано и отменено от заявок окна. Время — минуты, от часа ещё и часы.
+    «Кто пополнял» — только если за окно кто-то добавлял б/у.
+    Имена как есть: у отчёта нет parse_mode.
     """
     lines = [
         f"📊 Статистика · {period_label}",
         "",
         "👥 Пользователи",
         f"Всего: {summary.total_users}",
-        f"Новые: {summary.new_users}",
-        f"Активные: {summary.active_users}",
         f"Оформили заявку: {_with_share(summary.ordered_users, summary.active_users)}",
         f"Повторные: {_with_share(summary.repeat_users, summary.ordered_users)}",
         "",
         "🔄 Воронка заявок",
-        f"Всего: {summary.total_orders}",
-        f"Каталог: {summary.catalog_orders}",
-        f"Б/у: {summary.used_orders}",
+        (
+            f"Всего: {summary.total_orders} "
+            f"(Каталог: {summary.catalog_orders} · Б/у: {summary.used_orders})"
+        ),
         f"Продано: {_with_share(summary.sold_orders, summary.total_orders)}",
         f"Отменено: {_with_share(summary.cancelled_orders, summary.total_orders)}",
         f"Ожидают: {summary.waiting_orders}",
         _process_line(summary.avg_process_minutes),
+        "",
+        "🏒 Ремонтные клюшки",
+        f"В карусели сейчас: {summary.used_in_deck} шт.",
+        f"В заявках (ожидают): {summary.used_waiting} шт.",
+        f"Добавлено за сегодня: {summary.used_added_today} шт.",
     ]
+    if summary.used_contributors:
+        lines.append("Кто пополнял:")
+        lines.extend(
+            f"• {person.name}: {person.period} шт. (сегодня: {person.today})"
+            for person in summary.used_contributors
+        )
     return "\n".join(lines)
 
 

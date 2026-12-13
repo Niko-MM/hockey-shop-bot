@@ -15,7 +15,7 @@ from db.shop_models import (
     UsedStick,
     UsedStickStatus,
 )
-from repositories.stats import StatsRepository, UsedContributor
+from repositories.stats import StatsRepository, StatsSummary, UsedContributor, format_stats
 
 pytestmark = pytest.mark.asyncio
 
@@ -138,3 +138,94 @@ async def test_today_deck_and_waiting_ignore_the_window(shop_session):
         assert summary.used_added_today == 4
         assert summary.used_in_deck == _IN_DECK
         assert summary.used_waiting == 1
+
+
+_PERIOD = "За 7 дней"
+
+# new_users и active_users заполнены: если строки «Новые»/«Активные» вернутся, эталон их поймает.
+_FULL_REPORT = "\n".join(
+    [
+        "📊 Статистика · За 7 дней",
+        "",
+        "👥 Пользователи",
+        "Всего: 20",
+        "Оформили заявку: 8 (40%)",
+        "Повторные: 2 (25%)",
+        "",
+        "🔄 Воронка заявок",
+        "Всего: 12 (Каталог: 8 · Б/у: 4)",
+        "Продано: 6 (50%)",
+        "Отменено: 3 (25%)",
+        "Ожидают: 3",
+        "⏱ Среднее время обработки заявки: 1 ч 5 мин",
+        "",
+        "🏒 Ремонтные клюшки",
+        "В карусели сейчас: 5 шт.",
+        "В заявках (ожидают): 2 шт.",
+        "Добавлено за сегодня: 3 шт.",
+        "Кто пополнял:",
+        "• Иван: 3 шт. (сегодня: 2)",
+        "• Максим: 1 шт. (сегодня: 1)",
+    ]
+)
+
+
+def _hand_summary(
+    used_contributors: tuple[UsedContributor, ...] | None = None,
+) -> StatsSummary:
+    """Срез без базы. None — два автора, () — за окно б/у никто не добавлял."""
+    if used_contributors is None:
+        used_contributors = (
+            UsedContributor("Иван", 3, 2),
+            UsedContributor("Максим", 1, 1),
+        )
+    return StatsSummary(
+        total_users=20,
+        new_users=9,
+        active_users=20,
+        ordered_users=8,
+        repeat_users=2,
+        catalog_orders=8,
+        used_orders=4,
+        total_orders=12,
+        sold_orders=6,
+        cancelled_orders=3,
+        waiting_orders=3,
+        avg_process_minutes=65,
+        used_in_deck=5,
+        used_waiting=2,
+        used_added_today=3,
+        used_contributors=used_contributors,
+    )
+
+
+async def test_format_stats_matches_the_full_report():
+    """Два автора, доли и 65 минут — весь текст как в шаблоне отчёта."""
+    assert format_stats(_hand_summary(), _PERIOD) == _FULL_REPORT
+
+
+async def test_format_stats_hides_contributors_when_nobody_added_used():
+    """Пустой список авторов убирает «Кто пополнял», блок клюшек остаётся."""
+    text = format_stats(_hand_summary(used_contributors=()), _PERIOD)
+
+    assert "Кто пополнял:" not in text
+    assert "В карусели сейчас:" in text
+    assert "В заявках (ожидают):" in text
+    assert "Добавлено за сегодня:" in text
+
+
+async def test_format_stats_drops_new_and_active_lines():
+    """Поля new_users и active_users в текст не попадают."""
+    text = format_stats(_hand_summary(), _PERIOD)
+
+    assert "Новые:" not in text
+    assert "Активные:" not in text
+
+
+async def test_format_stats_keeps_catalog_only_inside_total():
+    """«Каталог: N» больше не отдельная строка, только внутри «Всего: …»."""
+    text = format_stats(_hand_summary(), _PERIOD)
+
+    assert not any(line.startswith("Каталог:") for line in text.splitlines())
+    assert text.count("Каталог:") == 1
+    assert "Всего: 12 (Каталог: 8 · Б/у: 4)" in text
