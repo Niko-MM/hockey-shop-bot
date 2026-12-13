@@ -38,8 +38,9 @@ def _backup_shop_db() -> None:
     """Снимок data/shop.db в data/backup перед миграцией схемы.
 
     Имя как у прежних копий: shop-ГГГГММДД-ЧЧММ.db. Снимок нужен, если нет таблицы
-    import_history или колонки categories.archived_at. Повтор не нужен, если файла
-    базы нет, обе уже на месте или свежая копия не старше самой базы.
+    import_history, колонки categories.archived_at или у used_sticks нет created_by.
+    Нет таблицы used_sticks — не повод для снимка. Повтор не нужен, если файла базы
+    нет, схема уже на месте или свежая копия не старше самой базы.
     """
     if not SHOP_DB_PATH.is_file():
         return
@@ -48,7 +49,15 @@ def _backup_shop_db() -> None:
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_history'"
         ).fetchone()
         category_columns = {row[1] for row in connection.execute("PRAGMA table_info(categories)")}
-    if has_import_history and "archived_at" in category_columns:
+        has_used_sticks = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'used_sticks'"
+        ).fetchone()
+        used_columns = {row[1] for row in connection.execute("PRAGMA table_info(used_sticks)")}
+    if (
+        has_import_history
+        and "archived_at" in category_columns
+        and (not has_used_sticks or "created_by" in used_columns)
+    ):
         return
     backup_dir = SHOP_DB_PATH.parent / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -142,6 +151,9 @@ def _migrate_shop_schema(sync_conn) -> None:
         sync_conn.execute(
             text("ALTER TABLE used_order_notices ADD COLUMN order_id INTEGER REFERENCES used_orders(id)")
         )
+    used_columns = {c["name"] for c in inspect(sync_conn).get_columns("used_sticks")}
+    if "created_by" not in used_columns:
+        sync_conn.execute(text("ALTER TABLE used_sticks ADD COLUMN created_by BIGINT"))
     sync_conn.execute(
         text(
             "INSERT INTO used_orders (stick_id, status, created_at) "

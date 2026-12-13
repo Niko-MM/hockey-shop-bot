@@ -340,7 +340,10 @@ class UsedStickStatus(str, Enum):
 
 
 class UsedStick(ShopBase):
-    """Одна отремонтированная клюшка. Не партия и не модель каталога."""
+    """Одна отремонтированная клюшка. Не партия и не модель каталога.
+
+    created_by — Telegram ID сотрудника, добавившего клюшку; пусто у клюшек, добавленных до появления поля.
+    """
 
     __tablename__ = "used_sticks"
 
@@ -355,6 +358,7 @@ class UsedStick(ShopBase):
         server_default=func.now(),
         nullable=False,
     )
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     photos: Mapped[list["UsedPhoto"]] = relationship(
         back_populates="stick",
