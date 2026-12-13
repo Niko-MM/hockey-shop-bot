@@ -7,15 +7,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import distinct, func, select
+from sqlalchemy import case, distinct, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import settings
 from db.shop_models import (
     BotUser,
     ReservationStatus,
+    ShopAdmin,
     ShopReservation,
     UsedOrder,
     UsedOrderStatus,
+    UsedPhoto,
+    UsedStick,
+    UsedStickStatus,
 )
 
 _NAME_LIMIT = 255
@@ -47,10 +52,39 @@ def _username(value: str | None) -> str | None:
     return value.strip().lstrip("@")
 
 
-def _since(days: int | None) -> datetime | None:
+def _since(days: int | None, now: datetime) -> datetime | None:
+    """Начало окна: now минус days. days is None — за всё время."""
     if days is None:
         return None
-    return _utc_now() - timedelta(days=days)
+    return _as_utc(now) - timedelta(days=days)
+
+
+def _today_start(now: datetime) -> datetime:
+    """Полночь текущих суток в settings.tz, переведённая в UTC.
+
+    SQLite хранит created_at как наивный UTC — сравнивать только с UTC.
+    """
+    local = _as_utc(now).astimezone(settings.tz)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc)
+
+
+def _contributor_name(
+    telegram_id: int,
+    admin_name: str | None,
+    admin_username: str | None,
+    full_name: str | None,
+    username: str | None,
+) -> str:
+    """ShopAdmin.name, иначе имя из бота, иначе @ник, иначе ID."""
+    if admin_name is not None and admin_name != str(telegram_id):
+        return admin_name
+    if full_name and full_name.strip():
+        return full_name
+    handle = _username(admin_username) or _username(username)
+    if handle:
+        return f"@{handle}"
+    return f"ID {telegram_id}"
 
 
 def _minutes_between(created: datetime, closed: datetime) -> float:
@@ -90,12 +124,23 @@ async def touch_user(session: AsyncSession, user: Any) -> None:
 
 
 @dataclass(frozen=True)
+class UsedContributor:
+    """Кто пополнял б/у: сколько за окно и сколько за сегодня."""
+
+    name: str
+    period: int
+    today: int
+
+
+@dataclass(frozen=True)
 class StatsSummary:
     """Срез пользователей и заявок.
 
     total_users и waiting_orders — на сейчас.
     Новые, активные, покупатели и поступившие заявки — по окну since.
     Продажи, отмены и среднее время — по закрытию в том же окне.
+    «Сейчас» — used_in_deck и used_waiting. «Сегодня» — по settings.tz.
+    used_contributors — по окну и за сегодня.
     """
 
     total_users: int
@@ -110,6 +155,10 @@ class StatsSummary:
     cancelled_orders: int
     waiting_orders: int
     avg_process_minutes: float | None
+    used_in_deck: int = 0
+    used_waiting: int = 0
+    used_added_today: int = 0
+    used_contributors: tuple[UsedContributor, ...] = ()
 
 
 class StatsRepository:
@@ -118,13 +167,19 @@ class StatsRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def summary(self, days: int | None) -> StatsSummary:
+    async def summary(
+        self, days: int | None, *, now: datetime | None = None
+    ) -> StatsSummary:
         """Метрики за последние days суток. days is None — за всё время.
 
-        since = сейчас минус days. Заявки и покупатели отбираются по created_at,
-        закрытые — по closed_at. Очередь waiting и всего пользователей — без окна.
+        now — точка «сейчас», по умолчанию текущее время. since считается от неё.
+        Заявки и покупатели — по created_at, закрытые — по closed_at.
+        Очередь waiting и всего пользователей — без окна.
+        «Сегодня» для б/у — полночь в settings.tz.
         """
-        since = _since(days)
+        now = now or _utc_now()
+        since = _since(days, now)
+        today = _today_start(now)
         ordered_users, repeat_users = await self._buyers(since)
         catalog_orders = await self._catalog_orders(since)
         used_orders = await self._used_orders(since)
@@ -145,6 +200,12 @@ class StatsRepository:
             cancelled_orders=cancelled_orders,
             waiting_orders=await self._waiting_orders(),
             avg_process_minutes=await self._avg_process_minutes(since),
+            used_in_deck=await self._used_in_deck(),
+            used_waiting=await self._used_waiting(),
+            used_added_today=await self._count(
+                UsedStick, UsedStick.created_at >= today
+            ),
+            used_contributors=await self._used_contributors(since, today),
         )
 
     async def _buyers(self, since: datetime | None) -> tuple[int, int]:
@@ -258,6 +319,83 @@ class StatsRepository:
         if not samples:
             return None
         return sum(samples) / len(samples)
+
+    async def _used_in_deck(self) -> int:
+        """Клюшки available с фото: так их показывает колода."""
+        has_photo = exists(
+            select(UsedPhoto.id).where(UsedPhoto.stick_id == UsedStick.id)
+        )
+        return await self._count(
+            UsedStick,
+            UsedStick.status == UsedStickStatus.AVAILABLE,
+            has_photo,
+        )
+
+    async def _used_waiting(self) -> int:
+        """Сколько разных клюшек сейчас в заявке со статусом waiting."""
+        return await self._count_distinct(
+            UsedOrder.stick_id,
+            UsedOrder.status == UsedOrderStatus.WAITING,
+        )
+
+    async def _used_contributors(
+        self, since: datetime | None, today: datetime
+    ) -> tuple[UsedContributor, ...]:
+        """Кто добавлял б/у за окно. Сегодня — с полуночи, без автора строки нет."""
+        period = (
+            func.count(UsedStick.id)
+            if since is None
+            else func.sum(case((UsedStick.created_at >= since, 1), else_=0))
+        )
+        added_today = func.sum(case((UsedStick.created_at >= today, 1), else_=0))
+        rows = (
+            await self._session.execute(
+                select(
+                    UsedStick.created_by,
+                    period,
+                    added_today,
+                    ShopAdmin.name,
+                    ShopAdmin.username,
+                    BotUser.full_name,
+                    BotUser.username,
+                )
+                .outerjoin(ShopAdmin, ShopAdmin.telegram_id == UsedStick.created_by)
+                .outerjoin(BotUser, BotUser.telegram_id == UsedStick.created_by)
+                .where(UsedStick.created_by.is_not(None))
+                .group_by(
+                    UsedStick.created_by,
+                    ShopAdmin.name,
+                    ShopAdmin.username,
+                    BotUser.full_name,
+                    BotUser.username,
+                )
+                .having(period > 0)
+            )
+        ).all()
+        contributors = [
+            UsedContributor(
+                name=_contributor_name(
+                    int(telegram_id),
+                    admin_name,
+                    admin_username,
+                    full_name,
+                    username,
+                ),
+                period=int(period_count or 0),
+                today=int(today_count or 0),
+            )
+            for (
+                telegram_id,
+                period_count,
+                today_count,
+                admin_name,
+                admin_username,
+                full_name,
+                username,
+            ) in rows
+        ]
+        contributors.sort(key=lambda item: (-item.period, item.name))
+        return tuple(contributors)
 
     async def _count(self, model: Any, *filters: Any) -> int:
         statement = select(func.count()).select_from(model)
