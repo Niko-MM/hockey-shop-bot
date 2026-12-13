@@ -1,3 +1,4 @@
+import asyncio
 import random
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -29,6 +30,7 @@ from db.shop_models import (
 )
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
+from keyboards.used import used_photos_step_kb, used_preview_kb
 from keyboards.menu import (
     BTN_DECK_EXIT,
     BTN_DECK_NEXT,
@@ -61,10 +63,13 @@ from services.order_code import allocate, order_code
 from services.order_notices import NoticeUpdater, closed_stamp
 from services.checkout import CheckoutText
 from services.notify import StaffNotifier
+from services.used_card import ALBUM_LIMIT, DESCRIPTION_LIMIT, merge_photos
 from states.used import UsedStickForm
 from utils.access import IsStaff, Role, RoleResolver
 
 router = Router()
+_photo_lock = asyncio.Lock()
+_ALBUM_WAIT = 0.8
 _MENU_TEXTS = frozenset({BTN_STICKS, BTN_GEAR, BTN_ACCESSORIES, BTN_REPAIRED})
 _staff = IsStaff()
 
@@ -90,17 +95,6 @@ def _choice_keyboard(pairs: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     for action, title in pairs:
         builder.button(text=title, callback_data=ShopCB(action=action).pack())
     builder.adjust(2)
-    return builder.as_markup()
-
-
-def _preview_keyboard(*, several: bool) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    if several:
-        builder.button(text="‹ Фото", callback_data=ShopCB(action="used_prev").pack())
-        builder.button(text="Фото ›", callback_data=ShopCB(action="used_next").pack())
-    builder.button(text="Подтвердить", callback_data=ShopCB(action="used_ok").pack())
-    builder.button(text="Отмена", callback_data=ShopCB(action="used_no").pack())
-    builder.adjust(2, 2) if several else builder.adjust(2)
     return builder.as_markup()
 
 
@@ -174,22 +168,79 @@ async def take_description(message: Message, state: FSMContext) -> None:
     if not text:
         await message.answer("Напиши описание.")
         return
+    if len(text) > DESCRIPTION_LIMIT:
+        await message.answer(
+            f"Слишком длинно. Нужно не больше {DESCRIPTION_LIMIT} символов."
+        )
+        return
     await state.update_data(description=text, photos=[])
     await state.set_state(UsedStickForm.photos)
     await message.answer(
         "Пришли фото, от одного до нескольких. Когда хватит, нажми Готово.",
-        reply_markup=_choice_keyboard([("used_photos_done", "Готово")]),
+        reply_markup=used_photos_step_kb(),
     )
+
+
+def _photos_progress(count: int) -> str:
+    return f"Фото {count} из {ALBUM_LIMIT}. Можно ещё или нажми «✅ Готово»."
 
 
 @router.message(UsedStickForm.photos, F.photo)
 async def take_photo(message: Message, state: FSMContext) -> None:
-    photo = message.photo[-1]
+    """Один снимок отвечает сразу. На альбом отвечает только первый кадр, когда пачка уже собрана."""
+    file_id = message.photo[-1].file_id
+    group_id = message.media_group_id
+    async with _photo_lock:
+        data = await state.get_data()
+        previous = list(data.get("photos") or [])
+        photos = merge_photos(previous, [file_id])
+        added = file_id in photos and file_id not in previous
+        hit_limit = len(photos) >= ALBUM_LIMIT
+        first_of_group = group_id is not None and data.get("photo_group") != group_id
+        payload: dict = {"photos": photos}
+        if first_of_group:
+            payload["photo_group"] = group_id
+        await state.update_data(**payload)
+    if hit_limit and not added:
+        if group_id is None or first_of_group:
+            await message.answer("Уже 10 фото — это максимум. Нажми «✅ Готово».")
+        return
+    if group_id is None:
+        await message.answer(_photos_progress(len(photos)), reply_markup=used_photos_step_kb())
+        return
+    if not first_of_group:
+        return
+    await asyncio.sleep(_ALBUM_WAIT)
+    photos = list((await state.get_data()).get("photos") or [])
+    await message.answer(_photos_progress(len(photos)), reply_markup=used_photos_step_kb())
+
+
+async def _show_preview(message: Message, state: FSMContext) -> None:
+    """Предпросмотр с первого фото. У прошлой карточки снимает кнопки и запоминает новую."""
     data = await state.get_data()
     photos = list(data.get("photos") or [])
-    photos.append(photo.file_id)
-    await state.update_data(photos=photos)
-    await message.answer(f"Фото {len(photos)}. Можно ещё или нажми Готово.")
+    await state.update_data(photo_index=0)
+    await state.set_state(UsedStickForm.preview)
+    preview_id = data.get("preview_id")
+    if preview_id is not None:
+        try:
+            await message.bot.edit_message_reply_markup(
+                chat_id=message.chat.id,
+                message_id=preview_id,
+                reply_markup=None,
+            )
+        except TelegramBadRequest:
+            pass
+    text = _card_text(data, index=0, total=len(photos))
+    markup = used_preview_kb(
+        several=len(photos) > 1,
+        can_add_photos=len(photos) < ALBUM_LIMIT,
+    )
+    try:
+        sent = await message.answer_photo(photos[0], caption=text, reply_markup=markup)
+    except TelegramBadRequest:
+        sent = await message.answer(text, reply_markup=markup)
+    await state.update_data(preview_id=sent.message_id)
 
 
 @router.callback_query(UsedStickForm.photos, ShopCB.filter(F.action == "used_photos_done"))
@@ -199,16 +250,9 @@ async def preview_used(callback: CallbackQuery, state: FSMContext) -> None:
     if not photos:
         await callback.answer("Нужно хотя бы одно фото", show_alert=True)
         return
-    await state.update_data(photo_index=0)
-    await state.set_state(UsedStickForm.preview)
     await callback.answer()
-    if callback.message:
-        text = _card_text(data, index=0, total=len(photos))
-        markup = _preview_keyboard(several=len(photos) > 1)
-        try:
-            await callback.message.answer_photo(photos[0], caption=text, reply_markup=markup)
-        except TelegramBadRequest:
-            await callback.message.answer(text, reply_markup=markup)
+    if isinstance(callback.message, Message):
+        await _show_preview(callback.message, state)
 
 
 @router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action.in_({"used_prev", "used_next"})))
@@ -227,7 +271,10 @@ async def flip_preview(callback: CallbackQuery, callback_data: ShopCB, state: FS
             media=photos[index],
             caption=_card_text(data, index=index, total=len(photos)),
         ),
-        reply_markup=_preview_keyboard(several=True),
+        reply_markup=used_preview_kb(
+            several=True,
+            can_add_photos=len(photos) < ALBUM_LIMIT,
+        ),
     )
 
 
