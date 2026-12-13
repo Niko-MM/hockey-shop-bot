@@ -1,4 +1,5 @@
 import asyncio
+import html
 import random
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -30,7 +31,7 @@ from db.shop_models import (
 )
 from keyboards.callbacks import ShopCB
 from keyboards.shop import used_admin_keyboard
-from keyboards.used import used_photos_step_kb, used_preview_kb
+from keyboards.used import used_photos_step_kb, used_preview_kb, used_text_step_kb
 from keyboards.menu import (
     BTN_DECK_EXIT,
     BTN_DECK_NEXT,
@@ -173,6 +174,10 @@ async def take_description(message: Message, state: FSMContext) -> None:
             f"Слишком длинно. Нужно не больше {DESCRIPTION_LIMIT} символов."
         )
         return
+    if (await state.get_data()).get("editing_text"):
+        await state.update_data(description=text, editing_text=False)
+        await _show_preview(message, state)
+        return
     await state.update_data(description=text, photos=[])
     await state.set_state(UsedStickForm.photos)
     await message.answer(
@@ -276,6 +281,63 @@ async def flip_preview(callback: CallbackQuery, callback_data: ShopCB, state: FS
             can_add_photos=len(photos) < ALBUM_LIMIT,
         ),
     )
+
+
+@router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action == "used_add_photos"))
+async def used_add_photos(callback: CallbackQuery, state: FSMContext) -> None:
+    """С предпросмотра снова на шаг фото. Уже загруженные снимки остаются."""
+    data = await state.get_data()
+    photos = list(data.get("photos") or [])
+    if len(photos) >= ALBUM_LIMIT:
+        await callback.answer("Уже 10 фото", show_alert=True)
+        return
+    await state.set_state(UsedStickForm.photos)
+    await state.update_data(photo_group=None)
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await callback.message.answer(
+            f"Пришли ещё фото — можно добавить {ALBUM_LIMIT - len(photos)}. "
+            "Когда хватит, нажми «✅ Готово».",
+            reply_markup=used_photos_step_kb(),
+        )
+
+
+@router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action == "used_edit_text"))
+async def used_edit_text(callback: CallbackQuery, state: FSMContext) -> None:
+    """Править текст карточки, не сбрасывая уже приложенные фото."""
+    data = await state.get_data()
+    description = str(data.get("description") or "")
+    await state.set_state(UsedStickForm.description)
+    await state.update_data(editing_text=True)
+    await callback.answer()
+    if not isinstance(callback.message, Message):
+        return
+    await callback.message.answer(
+        "Пришли исправленный текст. Текущий — ниже: скопируй, поправь и отправь.",
+        reply_markup=used_text_step_kb(),
+    )
+    await callback.message.answer(
+        "<pre>" + html.escape(description) + "</pre>",
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(UsedStickForm.description, ShopCB.filter(F.action == "used_to_preview"))
+async def used_to_preview(callback: CallbackQuery, state: FSMContext) -> None:
+    """Назад к предпросмотру без правок текста."""
+    if not list((await state.get_data()).get("photos") or []):
+        await callback.answer("Нужно хотя бы одно фото", show_alert=True)
+        return
+    await state.update_data(editing_text=False)
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await _show_preview(callback.message, state)
+
+
+@router.message(UsedStickForm.preview, F.photo)
+async def preview_ignores_photo(message: Message) -> None:
+    """Снимок на предпросмотре сам не дописывается: сначала кнопка на карточке."""
+    await message.answer("Чтобы добавить фото, нажми «➕ Добавить ещё фото» на карточке.")
 
 
 @router.callback_query(UsedStickForm.preview, ShopCB.filter(F.action == "used_ok"))
