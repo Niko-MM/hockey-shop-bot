@@ -320,3 +320,39 @@ async def test_photo_prefers_color_then_model(shop_session):
     assert by_batch[white.id].photo_file_id == "model-first"
     assert by_batch[plain.id].photo_file_ids == ()
     assert by_batch[plain.id].photo_file_id is None
+
+
+async def test_batches_carry_category_position(shop_session):
+    """Две категории формы с разным position отдают его своим партиям."""
+    gloves = await _category(shop_session, "Перчатки")
+    pants = await _category(shop_session, "Трусы")
+    gloves.section = "gear"
+    pants.section = "gear"
+    gloves.position = 4
+    pants.position = 1
+    city = ShopCity(name="Казань")
+    brand = Brand(name="Bauer")
+    shop_session.add_all([city, brand])
+    await shop_session.flush()
+    glove_batch, _glove_links = await _offer(
+        shop_session,
+        gloves,
+        brand=brand,
+        city=city,
+        model_name="Vapor",
+        remaining=2,
+    )
+    pants_batch, _pants_links = await _offer(
+        shop_session,
+        pants,
+        brand=brand,
+        city=city,
+        model_name="HP",
+        remaining=1,
+    )
+
+    items = await StockLoader().load(shop_session, "gear")
+
+    by_batch = {item.batch_id: item for item in items}
+    assert by_batch[glove_batch.id].category_position == 4
+    assert by_batch[pants_batch.id].category_position == 1

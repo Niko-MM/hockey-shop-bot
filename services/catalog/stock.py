@@ -32,6 +32,7 @@ class StockItem:
     photo_file_ids — фото цвета партии, иначе общие фото модели, иначе пусто.
     photo_file_id — первое из них, иначе None.
     free — штуки, которые ещё не держат брони waiting. price — цена продажи в рублях.
+    category_position — позиция категории на витрине (Category.position).
     """
 
     batch_id: int
@@ -46,6 +47,7 @@ class StockItem:
     free: int
     price: int
     photo_file_ids: tuple[str, ...] = ()
+    category_position: int = 0
 
     def __post_init__(self) -> None:
         """Один file_id в старом вызове становится альбомом из одного снимка."""
@@ -90,6 +92,7 @@ def _stock_statement(section: str) -> Select:
             func.coalesce(held.c.held_qty, 0).label("held"),
             Category.id.label("category_id"),
             Category.name.label("category_name"),
+            Category.position.label("category_position"),
             Brand.id.label("brand_id"),
             Brand.name.label("brand_name"),
             ProductModel.id.label("model_id"),
@@ -172,6 +175,7 @@ def _collect(rows, photos: dict[tuple[int, int | None], tuple[str, ...]]) -> lis
                 "batch_id": batch_id,
                 "category_id": int(row["category_id"]),
                 "category_name": row["category_name"],
+                "category_position": int(row["category_position"]),
                 "brand_id": int(row["brand_id"]),
                 "brand_name": row["brand_name"],
                 "model_id": int(row["model_id"]),
@@ -198,6 +202,7 @@ def _collect(rows, photos: dict[tuple[int, int | None], tuple[str, ...]]) -> lis
                 batch_id=draft["batch_id"],
                 category_id=draft["category_id"],
                 category_name=draft["category_name"],
+                category_position=draft["category_position"],
                 brand_id=draft["brand_id"],
                 brand_name=draft["brand_name"],
                 model_id=draft["model_id"],
