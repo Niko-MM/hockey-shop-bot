@@ -23,18 +23,21 @@ def test_accepted_caption_cuts_description_keeps_instruction(monkeypatch):
 
 
 def test_checkout_text_escapes_markup(monkeypatch):
-    """< и & в заявке, подписи и шаблоне становятся сущностями."""
+    """<b> и & в теле подписи и в шаблоне становятся сущностями, инструкция остаётся."""
     monkeypatch.setattr(settings, "seller_chat", "a<b&c")
-    caption = CheckoutText.accepted_caption(["<flex> & grip"], "#1<2&3")
+    caption = CheckoutText.accepted_caption(
+        ["Клюшка <b> & co", "цена < 100 & > 10"],
+        "#1<2&3",
+    )
     assert "Заявка #1&lt;2&amp;3 принята" in caption
-    assert "&lt;flex&gt; &amp; grip" in caption
-    assert caption.endswith(_INSTRUCTION.format(contact="@a&lt;b&amp;c"))
+    assert "Клюшка &lt;b&gt; &amp; co" in caption
+    assert "цена &lt; 100 &amp; &gt; 10" in caption
+    instruction = _INSTRUCTION.format(contact="@a&lt;b&amp;c")
+    assert caption.endswith(instruction)
+    assert "<b>Как оформить заказ:</b>" in caption
     plain = caption.replace("<b>", "").replace("</b>", "")
     assert "<" not in plain
     assert "№" not in caption
-
-    confirm = CheckoutText.confirm("цена < 100 & > 10")
-    assert confirm == "Проверьте заявку\n\nцена &lt; 100 &amp; &gt; 10\n\nПодтвердить?"
 
     template = CheckoutText.template("#0012 · Клюшка <b> & co")
     assert template == (

@@ -1,4 +1,4 @@
-"""Тексты оформления заявки: проверка, подпись после брони, шаблон доставки."""
+"""Тексты оформления заявки: подпись после брони и шаблон доставки."""
 
 from __future__ import annotations
 
@@ -12,13 +12,6 @@ _CAPTION_LIMIT = 1024
 
 class CheckoutText:
     """HTML покупателю. Чужой текст экранируется, инструкция в подписи не режется."""
-
-    @staticmethod
-    def confirm(body: str) -> str:
-        text = html.escape(body.strip())
-        if not text:
-            return "Проверьте заявку\n\nПодтвердить?"
-        return f"Проверьте заявку\n\n{text}\n\nПодтвердить?"
 
     @staticmethod
     def accepted_caption(head_lines: Sequence[str], code: str) -> str:
