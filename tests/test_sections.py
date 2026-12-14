@@ -1,4 +1,4 @@
-"""Разделы: у шлема и аксессуаров поля категории, у клюшек фиксированный порядок полей."""
+"""Разделы: три шага навигации; у формы и аксессуаров поля по position, у клюшек фиксированный порядок."""
 
 import pytest
 from sqlalchemy import select
@@ -11,7 +11,6 @@ from services.catalog.sections import (
     section_spec,
     sticks_spec,
 )
-from services.catalog.steps import AttributeStep, QtyStep
 
 
 async def _attributes(session, name: str) -> list[CategoryAttribute]:
@@ -25,9 +24,14 @@ async def _attributes(session, name: str) -> list[CategoryAttribute]:
     return list(rows)
 
 
+def _nav(spec) -> list[str]:
+    assert spec.nav_steps is spec.steps
+    return [step.key for step in spec.steps]
+
+
 @pytest.mark.asyncio
 async def test_helmet_steps_are_category_brand_model_size_qty(shop_session):
-    """Шлем: категория, фирма, модель, «Размер» и «Цвет» из сида, одна штука."""
+    """Шлем: категория, фирма, модель; «Размер» и «Цвет» из сида; одна штука."""
     attributes = await _attributes(shop_session, "Шлемы")
     spec = gear_spec(attributes)
     by_name = {attr.name: attr for attr in attributes}
@@ -35,34 +39,17 @@ async def test_helmet_steps_are_category_brand_model_size_qty(shop_session):
     assert spec.section == "gear"
     assert spec.title == "Форма"
     assert spec.max_qty == 1
-    assert [step.key for step in spec.steps] == [
-        "category",
-        "brand",
-        "model",
-        f"attr:{by_name['Размер'].id}",
-        f"attr:{by_name['Цвет'].id}",
-        "qty",
-    ]
-    size = spec.steps[3]
-    assert isinstance(size, AttributeStep)
-    assert size.attr_name == "Размер"
-    color = spec.steps[4]
-    assert isinstance(color, AttributeStep)
-    assert color.attr_name == "Цвет"
-    qty = spec.steps[-1]
-    assert isinstance(qty, QtyStep)
-    assert qty.max_qty == 1
+    assert _nav(spec) == ["category", "brand", "model"]
     assert [(field.attr_id, field.name) for field in spec.fields] == [
         (by_name["Размер"].id, "Размер"),
         (by_name["Цвет"].id, "Цвет"),
     ]
     assert all(isinstance(field, FieldSpec) for field in spec.fields)
-    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
 
 
 @pytest.mark.asyncio
 async def test_gear_fields_follow_category_position(shop_session):
-    """Поля формы не зашиты: порядок — position, новое поле категории попадает в шаги."""
+    """Поля формы не зашиты: порядок — position, новое поле категории попадает в fields."""
     gloves = await shop_session.scalar(select(Category).where(Category.name == "Перчатки"))
     assert gloves is not None
     attributes = await _attributes(shop_session, "Перчатки")
@@ -77,20 +64,19 @@ async def test_gear_fields_follow_category_position(shop_session):
     loaded = await _attributes(shop_session, "Перчатки")
     spec = gear_spec(loaded)
     fresh = {attr.name: attr for attr in loaded}
-    names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
 
-    assert names == ["Цвет", "Размер", "Жёсткость"]
+    assert spec.max_qty == 1
+    assert _nav(spec) == ["category", "brand", "model"]
     assert [(field.attr_id, field.name) for field in spec.fields] == [
         (fresh["Цвет"].id, "Цвет"),
         (fresh["Размер"].id, "Размер"),
         (fresh["Жёсткость"].id, "Жёсткость"),
     ]
-    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
 
 
 @pytest.mark.asyncio
 async def test_sticks_keep_fixed_attribute_order(shop_session):
-    """Хват → загиб → флекс → цвет, даже если position в базе другой. Лишнее поле не спрашиваем."""
+    """Хват → загиб → флекс → цвет, даже если position в базе другой. Лишнее поле не берём."""
     sticks = await shop_session.scalar(select(Category).where(Category.name == "Клюшки"))
     assert sticks is not None
     attributes = await _attributes(shop_session, "Клюшки")
@@ -102,28 +88,22 @@ async def test_sticks_keep_fixed_attribute_order(shop_session):
     loaded = await _attributes(shop_session, "Клюшки")
     spec = sticks_spec(loaded)
     by_name = {attr.name: attr for attr in loaded}
-    names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
 
     assert spec.section == "sticks"
     assert spec.title == "Клюшки"
     assert spec.max_qty == 3
-    assert [step.key for step in spec.steps[:3]] == ["category", "brand", "model"]
-    assert names == ["Хват", "Загиб", "Флекс", "Цвет"]
+    assert _nav(spec) == ["category", "brand", "model"]
     assert [(field.attr_id, field.name) for field in spec.fields] == [
         (by_name["Хват"].id, "Хват"),
         (by_name["Загиб"].id, "Загиб"),
         (by_name["Флекс"].id, "Флекс"),
         (by_name["Цвет"].id, "Цвет"),
     ]
-    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
-    assert spec.steps[-1].key == "qty"
-    assert isinstance(spec.steps[-1], QtyStep)
-    assert spec.steps[-1].max_qty == 3
 
 
 @pytest.mark.asyncio
 async def test_accessories_steps_are_category_brand_model_color_qty(shop_session):
-    """Аксессуары: категория, фирма, модель, «Цвет», количество до 5."""
+    """Аксессуары: категория, фирма, модель; поле «Цвет»; количество до 5."""
     category = await shop_session.scalar(select(Category).where(Category.name == "Аксессуары"))
     assert category is not None
     shop_session.add(CategoryAttribute(category_id=category.id, name="Цвет", position=0))
@@ -135,32 +115,23 @@ async def test_accessories_steps_are_category_brand_model_color_qty(shop_session
     assert spec.section == "accessories"
     assert spec.title == "Аксессуары"
     assert spec.max_qty == 5
-    assert [step.key for step in spec.steps] == [
-        "category",
-        "brand",
-        "model",
-        f"attr:{attributes[0].id}",
-        "qty",
-    ]
-    color = spec.steps[3]
-    assert isinstance(color, AttributeStep)
-    assert color.attr_name == "Цвет"
-    qty = spec.steps[-1]
-    assert isinstance(qty, QtyStep)
-    assert qty.max_qty == 5
+    assert _nav(spec) == ["category", "brand", "model"]
     assert [(field.attr_id, field.name) for field in spec.fields] == [
         (attributes[0].id, "Цвет"),
     ]
-    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
+    assert all(isinstance(field, FieldSpec) for field in spec.fields)
 
     wired = section_spec("accessories", attributes)
     assert wired.max_qty == 5
     assert [step.key for step in wired.steps] == [step.key for step in spec.steps]
+    assert [(field.attr_id, field.name) for field in wired.fields] == [
+        (field.attr_id, field.name) for field in spec.fields
+    ]
 
 
 @pytest.mark.asyncio
 async def test_accessories_fields_follow_category_position(shop_session):
-    """Поля аксессуаров не зашиты: порядок — position, новое поле категории попадает в шаги."""
+    """Поля аксессуаров не зашиты: порядок — position, входной список его не задаёт."""
     category = await shop_session.scalar(select(Category).where(Category.name == "Аксессуары"))
     assert category is not None
     shop_session.add(CategoryAttribute(category_id=category.id, name="Цвет", position=1))
@@ -170,12 +141,12 @@ async def test_accessories_fields_follow_category_position(shop_session):
 
     loaded = await _attributes(shop_session, "Аксессуары")
     spec = accessories_spec(list(reversed(loaded)))
-    names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
+    by_name = {attr.name: attr for attr in loaded}
 
-    assert names == ["Размер", "Цвет", "Жёсткость"]
-    assert [field.name for field in spec.fields] == ["Размер", "Цвет", "Жёсткость"]
-    assert [step.key for step in spec.steps[:3]] == ["category", "brand", "model"]
-    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
     assert spec.max_qty == 5
-    assert isinstance(spec.steps[-1], QtyStep)
-    assert spec.steps[-1].max_qty == 5
+    assert _nav(spec) == ["category", "brand", "model"]
+    assert [(field.attr_id, field.name) for field in spec.fields] == [
+        (by_name["Размер"].id, "Размер"),
+        (by_name["Цвет"].id, "Цвет"),
+        (by_name["Жёсткость"].id, "Жёсткость"),
+    ]

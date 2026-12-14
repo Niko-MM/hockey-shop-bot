@@ -1,7 +1,8 @@
-"""Разделы витрины: порядок вопросов и сколько штук можно взять за раз.
+"""Разделы витрины: навигация, поля конфигуратора и сколько штук можно взять за раз.
 
-Поля «Формы» и «Аксессуаров» приходят из CategoryAttribute по position, их список не зашит.
-У клюшек сначала категория, поля фиксированы: хват, загиб, флекс, цвет.
+Шаги во всех разделах одни: категория, фирма, модель. Поля конфигуратор берёт из fields.
+У «Формы» и «Аксессуаров» fields приходят из CategoryAttribute по position, список не зашит.
+У клюшек поля фиксированы: хват, загиб, флекс, цвет.
 """
 
 from __future__ import annotations
@@ -12,11 +13,9 @@ from typing import Protocol
 
 from services.catalog.steps import (
     SECTION_TITLES,
-    AttributeStep,
     BrandStep,
     CategoryStep,
     ModelStep,
-    QtyStep,
     Step,
 )
 
@@ -42,10 +41,10 @@ class FieldSpec:
 
 @dataclass(frozen=True)
 class SectionSpec:
-    """Готовый раздел: заголовок, шаги по порядку и потолок количества.
+    """Готовый раздел: заголовок, шаги навигации, потолок количества и поля.
 
-    max_qty is None — штук можно взять столько, сколько свободно.
-    fields — те же AttributeStep данными, в том же порядке.
+    steps — категория, фирма, модель. max_qty is None — штук можно взять столько,
+    сколько свободно. fields — поля конфигуратора в порядке раздела.
     """
 
     section: str
@@ -56,42 +55,23 @@ class SectionSpec:
 
     @property
     def nav_steps(self) -> tuple[Step, ...]:
-        """Шаги навигации: от начала до ModelStep включительно."""
-        for index, step in enumerate(self.steps):
-            if isinstance(step, ModelStep):
-                return self.steps[: index + 1]
-        return ()
+        """Шаги навигации. Совпадают со steps."""
+        return self.steps
 
 
 def sticks_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
-    """Клюшки: категория, фирма, модель, хват, загиб, флекс, цвет, количество до 3."""
-    return _spec("sticks", _stick_steps(attributes), max_qty=3)
+    """Клюшки: категория, фирма, модель; поля хват, загиб, флекс, цвет; до 3 штук."""
+    return _spec("sticks", _stick_fields(attributes), max_qty=3)
 
 
 def gear_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
-    """Форма: категория, фирма, модель, поля этой категории по position, 1 штука."""
-    ordered = sorted(attributes, key=lambda attr: (attr.position, attr.id))
-    steps: list[Step] = [
-        CategoryStep(),
-        BrandStep(),
-        ModelStep(),
-        *[AttributeStep(attr.id, attr.name) for attr in ordered],
-        QtyStep(1),
-    ]
-    return _spec("gear", steps, max_qty=1)
+    """Форма: категория, фирма, модель; поля этой категории по position; 1 штука."""
+    return _spec("gear", _fields_by_position(attributes), max_qty=1)
 
 
 def accessories_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
-    """Аксессуары: категория, фирма, модель, поля этой категории по position, количество до 5."""
-    ordered = sorted(attributes, key=lambda attr: (attr.position, attr.id))
-    steps: list[Step] = [
-        CategoryStep(),
-        BrandStep(),
-        ModelStep(),
-        *[AttributeStep(attr.id, attr.name) for attr in ordered],
-        QtyStep(5),
-    ]
-    return _spec("accessories", steps, max_qty=5)
+    """Аксессуары: категория, фирма, модель; поля этой категории по position; до 5 штук."""
+    return _spec("accessories", _fields_by_position(attributes), max_qty=5)
 
 
 def section_spec(section: str, attributes: Sequence[CategoryField] = ()) -> SectionSpec:
@@ -107,29 +87,28 @@ def section_spec(section: str, attributes: Sequence[CategoryField] = ()) -> Sect
 
 def _spec(
     section: str,
-    steps: list[Step],
+    fields: Sequence[FieldSpec],
     *,
     max_qty: int | None,
 ) -> SectionSpec:
-    fields = tuple(
-        FieldSpec(step.attr_id, step.attr_name)
-        for step in steps
-        if isinstance(step, AttributeStep)
-    )
     return SectionSpec(
         section=section,
         title=SECTION_TITLES[section],
-        steps=tuple(steps),
+        steps=(CategoryStep(), BrandStep(), ModelStep()),
         max_qty=max_qty,
-        fields=fields,
+        fields=tuple(fields),
     )
 
 
-def _stick_steps(attributes: Sequence[CategoryField]) -> list[Step]:
+def _stick_fields(attributes: Sequence[CategoryField]) -> list[FieldSpec]:
     by_name = {attr.name: attr for attr in attributes}
-    fields = [
-        AttributeStep(by_name[name].id, by_name[name].name)
+    return [
+        FieldSpec(by_name[name].id, by_name[name].name)
         for name in STICK_ATTRIBUTE_NAMES
         if name in by_name
     ]
-    return [CategoryStep(), BrandStep(), ModelStep(), *fields, QtyStep(3)]
+
+
+def _fields_by_position(attributes: Sequence[CategoryField]) -> list[FieldSpec]:
+    ordered = sorted(attributes, key=lambda attr: (attr.position, attr.id))
+    return [FieldSpec(attr.id, attr.name) for attr in ordered]
