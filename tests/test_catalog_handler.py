@@ -3,6 +3,7 @@
 import pytest
 from aiogram.methods import (
     AnswerCallbackQuery,
+    DeleteMessage,
     EditMessageMedia,
     EditMessageReplyMarkup,
     EditMessageText,
@@ -11,9 +12,12 @@ from aiogram.methods import (
 )
 
 from catalog_kit import RecordingBot, callback, fsm, photo_message, stock, text_message
+from db.shop_models import ShopBatch
 from handlers.catalog import (
+    _has_progress,
     _open_config,
     config_attr,
+    config_back,
     config_qty,
     go_back,
     open_section,
@@ -388,3 +392,98 @@ async def test_model_without_photo_stays_text(shop_session):
     assert "Хват: Правый" in (edited[0].text or "")
     assert (await state.get_data())["cfg"]["v"] == 2
     assert (await state.get_data())["cfg"]["photo"] is None
+
+
+async def test_back_from_photo_card_asks_model(shop_session):
+    """«Назад» с фото-карточки удаляет её и спрашивает модель. cfg в FSM не остаётся."""
+    photo = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+        photos=("AgAC_general",),
+    )
+    await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Fuse",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, photo["model_id"])
+    sent = bot.of(SendPhoto)[0]
+    cfg = (await state.get_data())["cfg"]
+
+    await _tap(bot, state, shop_session, _cfg_button(sent.reply_markup, "« Назад"), config_back)
+
+    deleted = bot.of(DeleteMessage)
+    assert [call.message_id for call in deleted] == [cfg["msg_id"]]
+    question = bot.of(SendMessage)[-1]
+    assert "Какая модель?" in (question.text or "")
+    assert "cfg" not in await state.get_data()
+
+
+async def test_auto_brand_and_model_hide_back(shop_session):
+    """Фирма и модель в auto, _has_progress ложен — на карточке нет «Назад».
+
+    Категория тоже в auto: иначе это ручной шаг и кнопка нужна.
+    """
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    items = await StockLoader().load(shop_session, "sticks")
+    head = next(item for item in items if item.model_id == created["model_id"])
+    selection = Selection(
+        section="sticks",
+        category_id=head.category_id,
+        brand_id=head.brand_id,
+        model_id=head.model_id,
+        auto={"category", "brand", "model"},
+    )
+    assert _has_progress(selection) is False
+    bot = RecordingBot()
+    state = fsm()
+
+    await _open_config(text_message(bot, BTN_STICKS), state, selection, items, fresh=True)
+
+    sent = bot.of(SendMessage)[-1]
+    assert "« Назад" not in _labels(sent.reply_markup)
+
+
+async def test_gone_model_alerts_and_asks_model(shop_session):
+    """Модель раскупили: alert и вопрос, какая модель ещё есть."""
+    gone = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    await stock(shop_session, "Клюшки", "Bauer", "Fuse", {"Хват": "Левый"}, 2, 7000)
+    await stock(shop_session, "Клюшки", "Bauer", "Vapor", {"Хват": "Левый"}, 2, 7000)
+    bot, state = await _configured(shop_session, gone["model_id"])
+    batch = await shop_session.get(ShopBatch, gone["batch_id"])
+    assert batch is not None
+    batch.remaining_quantity = 0
+    await shop_session.flush()
+    cfg = (await state.get_data())["cfg"]
+
+    await _tap(bot, state, shop_session, CfgCB(action="attr", v=cfg["v"]), config_attr)
+
+    assert bot.alerts() == ["Эта модель закончилась"]
+    question = bot.of(EditMessageText)[-1]
+    assert "Какая модель?" in (question.text or "")
+    assert "cfg" not in await state.get_data()

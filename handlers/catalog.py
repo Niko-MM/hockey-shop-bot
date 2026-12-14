@@ -572,6 +572,27 @@ def _model_stock(items: list[StockItem], model_id: int | None) -> list[StockItem
     return model_items(items, model_id)
 
 
+def _drop_card_steps(selection: Selection) -> None:
+    """Поля и количество с карточки не остаются шагом навигации."""
+    selection.picked = []
+    selection.qty = 0
+    selection.auto.difference_update(
+        {key for key in selection.auto if key == "qty" or key.startswith("attr:")}
+    )
+
+
+async def _back_to_list(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    selection: Selection,
+    items: list[StockItem],
+) -> None:
+    """К списку моделей или фирм. cfg снимает _store_selection внутри _show_next."""
+    _drop_card_steps(selection)
+    Pipeline(_spec(selection, items)).back(selection)
+    await _show_next(target, state, selection, items)
+
+
 async def _place_config(
     message: Message,
     text: str,
@@ -762,6 +783,7 @@ async def config_attr(
     own = model_items(items, config.model_id)
     if not own:
         await callback.answer(_MODEL_GONE, show_alert=True)
+        await _back_to_list(_ShownCallback(message), state, selection, items)
         return
     switched = switch(
         own,
@@ -832,3 +854,21 @@ async def config_qty(
 async def config_noop(callback: CallbackQuery) -> None:
     """Подпись количества. Нажатие ничего не меняет."""
     await callback.answer()
+
+
+@router.callback_query(CfgCB.filter(F.action == "back"))
+async def config_back(
+    callback: CallbackQuery,
+    callback_data: CfgCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    """С карточки к последнему ручному вопросу. Поля карточки в выборе не остаются."""
+    data = await state.get_data()
+    if not await _config_guard(callback, callback_data, data):
+        return
+    selection = _from_state(data)
+    if selection is None:
+        return
+    items = await StockLoader().load(session, selection.section)
+    await _back_to_list(callback, state, selection, items)
