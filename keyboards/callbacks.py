@@ -16,3 +16,11 @@ class OwnerCB(CallbackData, prefix="own"):
 class CatalogCB(CallbackData, prefix="cat", sep="|"):
     step: str
     value: int = 0
+
+
+# Колбэк карточки-конфигуратора. v — версия отрисовки: двойной тап по старой клавиатуре не применяется.
+class CfgCB(CallbackData, prefix="cfg", sep="|"):
+    action: str  # attr | inc | dec | buy | back | noop
+    attr: int = 0
+    value: int = 0
+    v: int = 0
