@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
+    DeleteMessages,
     EditMessageCaption,
     EditMessageMedia,
     EditMessageReplyMarkup,
@@ -94,6 +95,22 @@ async def test_open_sticks_asks_brand(shop_session):
 
     assert sent.text == "Клюшки. Какая фирма?"
     assert _labels(sent.reply_markup) == ["Bauer", "CCM"]
+
+
+async def test_reopen_section_does_not_delete_messages(shop_session):
+    """Повторное открытие раздела не вызывает DeleteMessages.
+
+    Старый ключ album в FSM тоже не заставляет снимать сообщения пачкой.
+    """
+    bot, state, _screen, first = await _opened(shop_session)
+    await state.update_data(album=[11, 12])
+
+    await open_section(text_message(bot, BTN_STICKS, message_id=2), state, shop_session)
+
+    assert bot.of(DeleteMessages) == []
+    again = bot.of(SendMessage)[-1]
+    assert again.text == first.text
+    assert "album" not in await state.get_data()
 
 
 async def test_pick_brand_asks_model(shop_session):
@@ -531,7 +548,7 @@ async def test_model_without_photo_stays_text(shop_session):
 
 
 async def test_back_from_photo_card_asks_model(shop_session):
-    """«Назад» с фото-карточки удаляет её и спрашивает модель. cfg в FSM не остаётся."""
+    """«Назад» с фото-карточки заменяет сообщение текстом вопроса. cfg в FSM не остаётся."""
     photo = await stock(
         shop_session,
         "Клюшки",
