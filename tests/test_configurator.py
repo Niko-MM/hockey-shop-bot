@@ -1,14 +1,18 @@
-"""Комбинация карточки: первая сборка с остатком, видимые поля, флекс и лимит."""
+"""Комбинация карточки: сборка, переключение, видимые поля, флекс и лимит."""
 
 import pytest
 
 from services.catalog.configurator import (
     Config,
+    Switched,
     initial,
     limit,
     matched,
     model_items,
     present_fields,
+    refresh,
+    step_qty,
+    switch,
     value_options,
     visible_fields,
 )
@@ -25,10 +29,13 @@ LEFT = 11
 RIGHT = 12
 F65 = 21
 F70 = 22
+F77 = 24
 F85 = 23
+F87 = 26
 WHITE = 31
 BLUE = 33
 RED = 32
+TRICOLOR = 34
 P92 = 41
 STANDARD = 50
 
@@ -255,3 +262,157 @@ def test_from_state_rejects_garbage(payload):
     """Чужой тип, обрезанная пара и повтор поля не становятся комбинацией."""
     with pytest.raises((TypeError, ValueError)):
         Config.from_state(payload)
+
+
+def _stick(
+    batch_id: int,
+    grip: int,
+    flex: int,
+    color: int,
+    *,
+    free: int = 1,
+    model_id: int = 7,
+) -> StockItem:
+    grip_raw = "Левый" if grip == LEFT else "Правый"
+    flex_raw = {F70: "70", F77: "77", F87: "87"}[flex]
+    color_raw = "Синий" if color == BLUE else "Триколор"
+    return _item(
+        batch_id=batch_id,
+        model_id=model_id,
+        free=free,
+        values=_values(
+            (1, grip, "Хват", grip_raw),
+            (2, flex, "Флекс", flex_raw),
+            (3, color, "Цвет", color_raw),
+        ),
+    )
+
+
+def _holed_sticks() -> list[StockItem]:
+    """Хват Л/П, флекс 70/77/87, цвет Синий/Триколор. Нет Левый+70+Триколор."""
+    return [
+        _stick(1, LEFT, F70, BLUE, free=3),
+        _stick(2, LEFT, F77, BLUE),
+        _stick(3, LEFT, F87, BLUE),
+        _stick(4, RIGHT, F70, BLUE, free=2),
+        _stick(5, RIGHT, F87, BLUE),
+        _stick(6, LEFT, F77, TRICOLOR, free=2),
+        _stick(7, LEFT, F87, TRICOLOR, free=4),
+        _stick(8, RIGHT, F70, TRICOLOR, free=5),
+        _stick(9, RIGHT, F87, TRICOLOR),
+    ]
+
+
+def test_switch_color_moves_flex_to_nearest():
+    """Триколора при флексе 70 и левом хвате нет. Флекс становится 77, не 87.
+
+    Правый+70+триколор в наличии, но хват сохраняется. changed — только флекс.
+    """
+    config = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=1)
+
+    switched = switch(_holed_sticks(), FIELDS, config, COLOR.attr_id, TRICOLOR, 3)
+
+    assert switched == Switched(
+        config=Config(model_id=7, picked={1: LEFT, 2: F77, 3: TRICOLOR}, qty=1),
+        changed=(FLEX,),
+    )
+    assert list(switched.config.picked) == [1, 2, 3]
+
+
+def test_switch_keeps_earlier_field():
+    """Из двух кандидатов остаётся совпадение более раннего поля.
+
+    Сейчас правый хват. Левый+70 меньше по сортировке, но хват раньше флекса,
+    поэтому хват остаётся правым, а флекс меняется.
+    """
+    items = [
+        _stick(1, RIGHT, F87, TRICOLOR),
+        _stick(2, LEFT, F70, TRICOLOR),
+    ]
+    config = Config(model_id=7, picked={1: RIGHT, 2: F70, 3: BLUE}, qty=1)
+
+    switched = switch(items, FIELDS, config, COLOR.attr_id, TRICOLOR, 3)
+
+    assert switched is not None
+    assert switched.config.picked == {1: RIGHT, 2: F87, 3: TRICOLOR}
+
+
+def test_switch_clamps_qty_to_free():
+    """Было 3 штуки. У левого+77+триколор free=2, у соседних больше — qty становится 2."""
+    config = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=3)
+
+    switched = switch(_holed_sticks(), FIELDS, config, COLOR.attr_id, TRICOLOR, 3)
+
+    assert switched is not None
+    assert switched.config.picked == {1: LEFT, 2: F77, 3: TRICOLOR}
+    assert switched.config.qty == 2
+
+
+def test_switch_unknown_value_is_none():
+    """value_id, которого нет у партий этой модели, не переключает карточку."""
+    items = [
+        _stick(1, LEFT, F70, BLUE),
+        _stick(2, LEFT, F70, TRICOLOR, model_id=8),
+    ]
+    config = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=1)
+
+    assert switch(items, FIELDS, config, COLOR.attr_id, 999, 3) is None
+    assert switch(items, FIELDS, config, COLOR.attr_id, TRICOLOR, 3) is None
+
+
+def test_refresh_replaces_missing_combo():
+    """Левый+70+синий исчез — ближайшая связка. Модель без остатка даёт None."""
+    config = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=1)
+    items = [item for item in _holed_sticks() if item.batch_id != 1]
+
+    switched = refresh(items, FIELDS, config, 3)
+
+    assert switched == Switched(
+        config=Config(model_id=7, picked={1: LEFT, 2: F77, 3: BLUE}, qty=1),
+        changed=(FLEX,),
+    )
+    assert refresh([], FIELDS, config, 3) is None
+    assert refresh([_stick(1, LEFT, F70, BLUE, free=0)], FIELDS, config, 3) is None
+    assert refresh([_stick(1, LEFT, F70, BLUE, model_id=8)], FIELDS, config, 3) is None
+
+
+def test_refresh_keeps_live_combo_and_clamps_qty():
+    """Пока связка в наличии, поля те же, даже если соседний флекс меньше. qty сжимается."""
+    config = Config(model_id=7, picked={1: LEFT, 2: F87, 3: BLUE}, qty=3)
+    items = [
+        _stick(1, LEFT, F87, BLUE, free=2),
+        _stick(2, LEFT, F70, BLUE, free=5),
+    ]
+
+    switched = refresh(items, FIELDS, config, None)
+
+    assert switched == Switched(
+        config=Config(model_id=7, picked={1: LEFT, 2: F87, 3: BLUE}, qty=2),
+        changed=(),
+    )
+
+
+def test_step_qty_stops_at_bounds():
+    """Ниже 1 и выше limit количество не меняется: возвращается тот же config."""
+    items = [_stick(1, LEFT, F70, BLUE, free=5)]
+    low = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=1)
+    high = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=3)
+
+    same, stuck = step_qty(items, low, -1, 3)
+    assert same is low
+    assert stuck is True
+
+    same, stuck = step_qty(items, high, 1, 3)
+    assert same is high
+    assert stuck is True
+
+    stock = [_stick(1, LEFT, F70, BLUE, free=2)]
+    capped = Config(model_id=7, picked={1: LEFT, 2: F70, 3: BLUE}, qty=2)
+    same, stuck = step_qty(stock, capped, 1, 5)
+    assert same is capped
+    assert stuck is True
+
+    moved, stuck = step_qty(items, low, 1, 3)
+    assert stuck is False
+    assert moved.qty == 2
+    assert low.qty == 1
