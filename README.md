@@ -1,6 +1,6 @@
 # hockey-gear-inventory-bot
 
-Telegram-бот витрины хоккейной экипировки.
+Telegram-бот магазин хоккейной экипировки.
 
 Стек: Python 3.13, [aiogram](https://docs.aiogram.dev/) 3.x, SQLAlchemy (async) + SQLite. Рабочая база — `data/shop.db`.
 
