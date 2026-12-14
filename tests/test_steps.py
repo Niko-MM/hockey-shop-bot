@@ -180,6 +180,33 @@ def test_question_lists_model_and_picked_values():
     assert qty_text == "Vapor 3X · левый · P28 · 70. Сколько клюшек?"
 
 
+def test_standard_brand_and_value_hidden_from_questions():
+    """Фирма «Стандарт» не входит в вопрос модели, « стандарт » — в заголовок поля."""
+    color_id, size_id = 7, 8
+    items = [
+        _item(
+            category_id=20,
+            category_name="Грип-лента и ручки",
+            brand_name="Стандарт",
+            model_name="Lizard Skins",
+            values={
+                color_id: (70, "Цвет", " стандарт "),
+                size_id: (80, "Размер", "M"),
+            },
+        )
+    ]
+    selection = Selection(section="accessories", category_id=20)
+
+    assert ModelStep().question(selection, items) == "Грип-лента и ручки. Какая модель?"
+
+    text = AttributeStep(size_id, "Размер").question(
+        Selection(section="accessories", category_id=20, picked=[(color_id, 70)]),
+        items,
+    )
+    assert text == "Lizard Skins. Размер?"
+    assert "стандарт" not in text.casefold()
+
+
 def test_empty_items_say_nothing_in_stock():
     """Нет позиций — не «какая фирма», а «Пока нет»."""
     selection = Selection(section="sticks")

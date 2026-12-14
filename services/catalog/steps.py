@@ -9,9 +9,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from services.catalog.display import display_name, is_standard, join_visible
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem
-from services.import_schema import STANDARD
 
 # Заголовки разделов. Тот же текст, что на кнопках меню.
 SECTION_TITLES = {
@@ -66,12 +66,13 @@ def _picked_title(item: StockItem, selection: Selection) -> str:
     «Стандарт» — пустая модель или цвет в листе, покупатель его не видит.
     """
     parts = []
-    if item.model_name != STANDARD:
-        parts.append(item.model_name)
+    if not is_standard(item.model_name):
+        parts.append(display_name(item.model_name))
     for attr_id, _value_id in selection.picked:
         slot = item.values.get(attr_id)
-        if slot is not None and slot[2] != STANDARD:
-            parts.append(slot[2])
+        if slot is None or is_standard(slot[2]):
+            continue
+        parts.append(display_name(slot[2]))
     return " · ".join(parts)
 
 
@@ -177,7 +178,8 @@ class ModelStep(Step):
         if not items:
             return empty_text(selection.section)
         brand = items[0].brand_name
-        return f"{_category_label(selection, items)} · {brand}. Какая модель?"
+        title = join_visible([_category_label(selection, items), brand])
+        return _sentence(title, "Какая модель?")
 
     def options(self, items: list[StockItem]) -> list[Option]:
         rows = _group(items, lambda item: (item.model_id, item.model_name))
