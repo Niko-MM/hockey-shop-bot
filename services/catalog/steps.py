@@ -102,7 +102,7 @@ def _model_title(name: str, low: int, high: int) -> str:
 class Step(ABC):
     """Один вопрос пайплайна.
 
-    key совпадает с ключом Selection: category, brand, model, qty, attr:<id>.
+    key совпадает с ключом Selection: category, brand, model, attr:<id>.
     """
 
     @property
@@ -274,44 +274,6 @@ class AttributeStep(Step):
             return None
         value_id, _attr_name, value = slot
         return value_id, value
-
-
-class QtyStep(Step):
-    """Сколько штук. Кнопок не больше max_qty и не больше свободного остатка.
-
-    max_qty is None — потолка нет, только остаток. Так у аксессуаров.
-    """
-
-    def __init__(self, max_qty: int | None) -> None:
-        self.max_qty = max_qty
-
-    @property
-    def key(self) -> str:
-        return "qty"
-
-    def question(self, selection: Selection, items: list[StockItem]) -> str:
-        if not items:
-            return empty_text(selection.section)
-        title = _picked_title(items[0], selection)
-        ask = "Сколько клюшек?" if selection.section == "sticks" else "Сколько?"
-        return _sentence(title, ask)
-
-    def options(self, items: list[StockItem]) -> list[Option]:
-        free = sum(item.free for item in items)
-        if free <= 0:
-            return []
-        limit = free if self.max_qty is None else min(self.max_qty, free)
-        if limit <= 0:
-            return []
-        built = [Option(number, str(number)) for number in range(1, limit + 1)]
-        built.sort(key=self.sort_key)
-        return built
-
-    def is_done(self, selection: Selection) -> bool:
-        return selection.qty > 0
-
-    def sort_key(self, option: Option) -> tuple:
-        return (option.id,)
 
 
 def _flex_number(name: str) -> int | float | None:

@@ -1,7 +1,7 @@
 """Шаги витрины: кнопки без числа штук, флекс идёт числом."""
 
 from services.catalog.selection import Selection
-from services.catalog.steps import AttributeStep, BrandStep, CategoryStep, ModelStep, QtyStep
+from services.catalog.steps import AttributeStep, BrandStep, CategoryStep, ModelStep
 from services.catalog.stock import StockItem
 
 
@@ -235,19 +235,6 @@ def test_apply_marks_step_done():
     assert "attr:5" not in selection.auto
 
 
-def test_qty_is_capped_by_max_and_stock():
-    """Клюшек не больше 3 и не больше free. Без потолка кнопки идут до остатка."""
-    sticks = [_item(batch_id=1, free=2), _item(batch_id=2, free=8)]
-    assert [option.id for option in QtyStep(3).options(sticks)] == [1, 2, 3]
-    assert [option.title for option in QtyStep(3).options(sticks)] == ["1", "2", "3"]
-
-    short = [_item(free=2)]
-    assert [option.id for option in QtyStep(3).options(short)] == [1, 2]
-
-    assert [option.id for option in QtyStep(None).options(short)] == [1, 2]
-    assert QtyStep(3).question(Selection(section="sticks"), short) == "JetSpeed. Сколько клюшек?"
-
-
 def test_question_lists_model_and_picked_values():
     """После хвата и загиба вопрос флекса содержит оба. Вопрос загиба не показывает флекс."""
     grip_id, curve_id, flex_id = 3, 4, 5
@@ -274,15 +261,6 @@ def test_question_lists_model_and_picked_values():
         items,
     )
     assert flex_text == "Vapor 3X · левый · P28. Какой флекс?"
-
-    qty_text = QtyStep(3).question(
-        Selection(
-            section="sticks",
-            picked=[(grip_id, 30), (curve_id, 40), (flex_id, 50)],
-        ),
-        items,
-    )
-    assert qty_text == "Vapor 3X · левый · P28 · 70. Сколько клюшек?"
 
 
 def test_standard_brand_and_value_hidden_from_questions():
