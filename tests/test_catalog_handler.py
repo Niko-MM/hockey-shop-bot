@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 import pytest
+from aiogram import F
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import (
     AnswerCallbackQuery,
@@ -19,6 +20,7 @@ from sqlalchemy import select
 from catalog_kit import RecordingBot, callback, fsm, photo_message, stock, text_message
 from config import settings
 from db.shop_models import Customer, ReservationStatus, ShopBatch, ShopReservation
+import handlers.catalog as catalog_handlers
 from handlers.catalog import (
     _has_progress,
     _open_config,
@@ -29,6 +31,7 @@ from handlers.catalog import (
     go_back,
     open_section,
     pick_step,
+    router,
 )
 from keyboards.callbacks import CatalogCB, CfgCB
 from keyboards.menu import BTN_STICKS
@@ -56,6 +59,18 @@ def _button_value(markup, title: str) -> int:
             if button.text == title:
                 return CatalogCB.unpack(button.callback_data).value
     raise AssertionError(title)
+
+
+def _button_by_prefix(markup, prefix: str) -> CatalogCB:
+    for row in markup.inline_keyboard:
+        for button in row:
+            if button.text.startswith(prefix):
+                return CatalogCB.unpack(button.callback_data)
+    raise AssertionError(prefix)
+
+
+def _has_reserve(markup) -> bool:
+    return any(label.startswith("✅ Забронировать ·") for label in _labels(markup))
 
 
 async def _opened(session):
@@ -131,6 +146,115 @@ async def test_unknown_value_says_gone(shop_session):
     await pick_step(callback(bot, screen, missing.pack()), missing, state, shop_session)
 
     assert bot.alerts() == ["Этого уже нет"]
+
+
+async def test_pick_model_edits_text_into_reserve_card(shop_session):
+    """Модель без фото: вопрос правится на карточку с «Забронировать», хват уже не спрашиваем."""
+    bot, state, screen, sent = await _opened(shop_session)
+    brand = CatalogCB(step="brand", value=_button_value(sent.reply_markup, "Bauer"))
+    await pick_step(callback(bot, screen, brand.pack()), brand, state, shop_session)
+    models = bot.of(EditMessageText)[-1]
+    model = _button_by_prefix(models.reply_markup, "Flylite")
+
+    await pick_step(callback(bot, screen, model.pack()), model, state, shop_session)
+
+    card = bot.of(EditMessageText)[-1]
+    assert "Цена:" in (card.text or "")
+    assert "Какая модель?" not in (card.text or "")
+    assert _has_reserve(card.reply_markup)
+    assert bot.of(SendPhoto) == []
+    data = await state.get_data()
+    assert data["picked"] == []
+    assert data["qty"] == 0
+    assert "cfg" in data
+
+
+async def test_pick_model_sends_photo_card(shop_session):
+    """У модели есть кадр: вместо вопроса уходит фото с кнопкой брони."""
+    for grip in ("Левый", "Правый"):
+        await stock(
+            shop_session,
+            "Клюшки",
+            "Bauer",
+            "Flylite",
+            {"Хват": grip},
+            2,
+            7000,
+            photos=("AgAC_fly",),
+        )
+    await stock(shop_session, "Клюшки", "Bauer", "Fuse", {"Хват": "Левый"}, 2, 8000)
+    bot = RecordingBot()
+    state = fsm()
+    await open_section(text_message(bot, BTN_STICKS), state, shop_session)
+    question = bot.of(SendMessage)[-1]
+    model = _button_by_prefix(question.reply_markup, "Flylite")
+    screen = text_message(bot, question.text or "", message_id=_SENT_ID)
+
+    await pick_step(callback(bot, screen, model.pack()), model, state, shop_session)
+
+    sent = bot.of(SendPhoto)
+    assert len(sent) == 1
+    assert sent[0].photo == "AgAC_fly"
+    assert _has_reserve(sent[0].reply_markup)
+    assert "Какая модель?" not in (sent[0].caption or "")
+
+
+async def test_auto_section_opens_card_fresh(shop_session):
+    """Категория, фирма и модель одни: карточка сразу новым сообщением из меню."""
+    await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+        photos=("AgAC_only",),
+    )
+    bot = RecordingBot()
+    state = fsm()
+
+    await open_section(text_message(bot, BTN_STICKS), state, shop_session)
+
+    assert bot.of(SendMessage) == []
+    assert bot.of(EditMessageText) == []
+    sent = bot.of(SendPhoto)
+    assert len(sent) == 1
+    assert sent[0].photo == "AgAC_only"
+    assert _has_reserve(sent[0].reply_markup)
+    data = await state.get_data()
+    assert data["model_id"] is not None
+    assert data["picked"] == []
+    assert data["qty"] == 0
+    assert "qty" not in data["auto"]
+    assert not any(key.startswith("attr:") for key in data["auto"])
+    assert data["cfg"]["msg_id"] == _SENT_ID
+    assert data["cfg"]["v"] == 1
+
+
+async def test_checkout_callback_is_not_handled():
+    """Старый CatalogCB(step='checkout') не попадает в pick_step, хендлера checkout нет."""
+    assert not hasattr(catalog_handlers, "checkout")
+    assert not hasattr(catalog_handlers, "confirm_order")
+    handler = next(
+        item for item in router.callback_query.handlers if item.callback is pick_step
+    )
+    bot = RecordingBot()
+    screen = text_message(bot, "экран")
+
+    async def accepted(step: str) -> bool:
+        query = callback(bot, screen, CatalogCB(step=step).pack())
+        ok, _payload = await handler.check(query)
+        return ok
+
+    assert await accepted("checkout") is False
+    assert await accepted("confirm") is False
+    assert await accepted("category") is True
+    assert await accepted("brand") is True
+    assert await accepted("model") is True
+    nav = CatalogCB.filter(F.step.in_({"category", "brand", "model"}))
+    checkout = callback(bot, screen, CatalogCB(step="checkout").pack())
+    assert await nav(checkout) is False
 
 
 def _cfg_button(markup, title: str) -> CfgCB:

@@ -17,15 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
 from keyboards.callbacks import CatalogCB, CfgCB
-from keyboards.catalog import (
-    confirm_keyboard,
-    configurator_keyboard,
-    order_keyboard,
-    step_keyboard,
-)
+from keyboards.catalog import configurator_keyboard, step_keyboard
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
-from services.catalog.card import CardPresenter, ProductCard
+from services.catalog.card import CardPresenter
 from services.catalog.config_card import ConfigCard
 from services.catalog.config_screen import ConfigScreen, Shown
 from services.catalog.configurator import (
@@ -57,8 +52,6 @@ _SECTION_BY_BUTTON = {
     BTN_GEAR: "gear",
     BTN_ACCESSORIES: "accessories",
 }
-# Эти шаги не пишут Selection: назад и оформление.
-_SERVICE_STEPS = frozenset({"back", "checkout", "confirm"})
 _PRESENTER = CardPresenter()
 _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
@@ -305,22 +298,12 @@ async def _ignore_telegram(call) -> bool:
     return True
 
 
-async def _show_card(
-    target: Message | CallbackQuery,
-    items: list[StockItem],
-    selection: Selection,
-    state: FSMContext,
-) -> None:
-    data = await state.get_data()
-    card = ProductCard.from_items(items, selection)
-    await _show(
-        target,
-        card.text,
-        order_keyboard(),
-        photo_for(items, selection),
-        state,
-        photos=photos_for(items, selection),
-        album=tuple(data.get("album", ())),
+def _nav_only(selection: Selection) -> None:
+    """Поля и количество с карточки не остаются шагом навигации."""
+    selection.picked = []
+    selection.qty = 0
+    selection.auto.difference_update(
+        {key for key in selection.auto if key == "qty" or key.startswith("attr:")}
     )
 
 
@@ -335,14 +318,27 @@ async def _show_next(
     spec = _spec(selection, items)
     pipeline = Pipeline(spec)
     step = pipeline.next_step(items, selection)
+    if selection.model_id is not None:
+        _nav_only(selection)
+        message = _message_of(target)
+        if isinstance(target, CallbackQuery):
+            await target.answer()
+        if isinstance(message, Message):
+            await _open_config(
+                message,
+                state,
+                selection,
+                items,
+                fresh=isinstance(target, Message),
+            )
+        return
     await _store_selection(state, selection)
+    if step is None:
+        return
     data = await state.get_data()
     photos = photos_for(items, selection)
     album = tuple(data.get("album", ()))
     photo = photo_for(items, selection)
-    if step is None:
-        await _show_card(target, items, selection, state)
-        return
     matched = pipeline.filter(items, selection)
     await _show(
         target,
@@ -353,20 +349,6 @@ async def _show_next(
         photos=photos,
         album=album,
     )
-
-
-def _reopen_stock(selection: Selection, items: list[StockItem]) -> None:
-    """Снимает количество. Если вариант раскупили — ещё и шаги без остатка.
-
-    pick убирает qty. Пока под выбор ничего нет, back снимает последний ручной
-    шаг: дальше вопрос количества или фирмы, а не карточка «Пока нет» с «Оформить».
-    """
-    selection.pick("qty", 0)
-    while items and not any(selection.matches(item) for item in items):
-        before = selection.to_state()
-        selection.back()
-        if selection.to_state() == before:
-            return
 
 
 def _staff_text(text_body: str, customer: Customer, code: str) -> str:
@@ -434,130 +416,16 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
 
 @router.callback_query(CatalogCB.filter(F.step == "back"))
 async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    data = await state.get_data()
-    selection = _from_state(data)
-    if selection is None:
-        await callback.answer(_RESTART, show_alert=True)
-        return
-    items = await StockLoader().load(session, selection.section)
-    if data.get("stage") == "confirm":
-        await _store_selection(state, selection)
-        if len(photos_for(items, selection)) >= 2:
-            card = ProductCard.from_items(items, selection)
-            await callback.answer()
-            message = callback.message
-            if message is not None:
-                try:
-                    await message.edit_text(card.text, reply_markup=order_keyboard())
-                except TelegramBadRequest as exc:
-                    if "message is not modified" not in str(exc).lower():
-                        raise
-            return
-        await _show_card(callback, items, selection, state)
-        return
-    Pipeline(_spec(selection, items)).back(selection)
-    await _show_next(callback, state, selection, items)
-
-
-@router.callback_query(CatalogCB.filter(F.step == "checkout"))
-async def checkout(
-    callback: CallbackQuery,
-    state: FSMContext,
-    session: AsyncSession,
-) -> None:
     selection = _from_state(await state.get_data())
     if selection is None:
         await callback.answer(_RESTART, show_alert=True)
         return
-    if selection.qty <= 0:
-        await callback.answer(_CANNOT_RESERVE, show_alert=True)
-        return
     items = await StockLoader().load(session, selection.section)
-    card = ProductCard.from_items(items, selection)
-    await _store_selection(state, selection, stage="confirm")
-    await callback.answer()
-    await _edit_html(callback, CheckoutText.confirm(card.text), confirm_keyboard())
+    Pipeline(_spec(selection, items)).back(selection)
+    await _show_next(callback, state, selection, items)
 
 
-@router.callback_query(CatalogCB.filter(F.step == "confirm"))
-async def confirm_order(
-    callback: CallbackQuery,
-    state: FSMContext,
-    session: AsyncSession,
-) -> None:
-    data = await state.get_data()
-    if data.get("stage") == "reserving":
-        await callback.answer(_RESERVING, show_alert=True)
-        return
-    selection = _from_state(data)
-    if selection is None or data.get("stage") != "confirm":
-        await callback.answer(_RESTART, show_alert=True)
-        return
-    if selection.qty <= 0:
-        await callback.answer(_CANNOT_RESERVE, show_alert=True)
-        return
-    # До первого запроса в базу: повторный тап видит reserving и не пишет вторую бронь.
-    await state.update_data(stage="reserving")
-    try:
-        items = await StockLoader().load(session, selection.section)
-        card = ProductCard.from_items(items, selection)
-        service = ReservationService(session)
-        customer = await service.customer_for(callback.from_user)
-        created = [] if customer is None else await service.reserve(selection, customer)
-    except Exception:
-        await state.update_data(stage="confirm")
-        raise
-    if customer is None or not created:
-        await session.commit()
-        fresh = await StockLoader().load(session, selection.section)
-        free = sum(item.free for item in fresh if selection.matches(item))
-        if free < selection.qty:
-            _reopen_stock(selection, fresh)
-            await callback.answer(_CANNOT_RESERVE, show_alert=True)
-            await _show_next(_ShownCallback(callback.message), state, selection, fresh)
-            return
-        await _store_selection(state, selection)
-        await callback.answer(_CANNOT_RESERVE, show_alert=True)
-        await _show_card(_ShownCallback(callback.message), fresh, selection, state)
-        return
-    order_no = int(created[0].order_no or created[0].id)
-    code = order_code(order_no)
-    await session.commit()
-    await state.clear()
-    await session.refresh(customer)
-    for row in created:
-        await session.refresh(row)
-    first_photo = card.photo_file_ids[:1]
-    if await _ignore_telegram(
-        _notify_staff(
-            callback.bot,
-            session,
-            created,
-            card.text,
-            first_photo[0] if first_photo else None,
-            customer,
-            code,
-        )
-    ):
-        await session.commit()
-    await _ignore_telegram(callback.answer())
-    await _ignore_telegram(
-        _edit_html(
-            callback,
-            CheckoutText.accepted_caption(card.text.splitlines(), code),
-            None,
-        )
-    )
-    if callback.message is not None:
-        await _ignore_telegram(
-            callback.message.answer(
-                CheckoutText.template(code),
-                parse_mode="HTML",
-            )
-        )
-
-
-@router.callback_query(CatalogCB.filter(F.step.not_in(_SERVICE_STEPS)))
+@router.callback_query(CatalogCB.filter(F.step.in_({"category", "brand", "model"})))
 async def pick_step(
     callback: CallbackQuery,
     callback_data: CatalogCB,
@@ -589,15 +457,6 @@ def _model_stock(items: list[StockItem], model_id: int | None) -> list[StockItem
     return model_items(items, model_id)
 
 
-def _drop_card_steps(selection: Selection) -> None:
-    """Поля и количество с карточки не остаются шагом навигации."""
-    selection.picked = []
-    selection.qty = 0
-    selection.auto.difference_update(
-        {key for key in selection.auto if key == "qty" or key.startswith("attr:")}
-    )
-
-
 async def _back_to_list(
     target: Message | CallbackQuery,
     state: FSMContext,
@@ -605,7 +464,7 @@ async def _back_to_list(
     items: list[StockItem],
 ) -> None:
     """К списку моделей или фирм. cfg снимает _store_selection внутри _show_next."""
-    _drop_card_steps(selection)
+    _nav_only(selection)
     Pipeline(_spec(selection, items)).back(selection)
     await _show_next(target, state, selection, items)
 
