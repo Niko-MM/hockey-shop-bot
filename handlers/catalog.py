@@ -3,6 +3,7 @@
 Запросов к базе здесь нет. Остаток — StockLoader, шаги — Pipeline,
 карточка — CardPresenter, удержание — ReservationService, рассылка — StaffNotifier.
 Id сообщений текущего альбома лежат в FSM под ключом album.
+Карточка-конфигуратор — под ключом cfg: комбинация, сообщение, версия и фото.
 """
 
 from dataclasses import dataclass
@@ -14,17 +15,34 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.shop_models import Customer, ReservationNotice, ShopReservation
-from keyboards.callbacks import CatalogCB
-from keyboards.catalog import confirm_keyboard, order_keyboard, step_keyboard
+from keyboards.callbacks import CatalogCB, CfgCB
+from keyboards.catalog import (
+    confirm_keyboard,
+    configurator_keyboard,
+    order_keyboard,
+    step_keyboard,
+)
 from keyboards.menu import BTN_ACCESSORIES, BTN_GEAR, BTN_STICKS
 from keyboards.shop import reservation_admin_keyboard
 from services.catalog.card import CardPresenter, ProductCard
+from services.catalog.config_card import ConfigCard
+from services.catalog.config_screen import ConfigScreen, Shown
+from services.catalog.configurator import (
+    Config,
+    initial,
+    matched,
+    model_items,
+    refresh,
+    step_qty,
+    switch,
+)
+from services.catalog.display import display_name
 from services.catalog.photo import photo_for, photos_for
 from services.catalog.pipeline import Pipeline
 from services.catalog.reservation import ReservationService
-from services.catalog.sections import SectionSpec, section_spec
+from services.catalog.sections import FieldSpec, SectionSpec, section_spec
 from services.catalog.selection import Selection
-from services.catalog.steps import AttributeStep, Step
+from services.catalog.steps import AttributeStep, Step, empty_text
 from services.catalog.stock import StockItem, StockLoader
 from services.checkout import CheckoutText
 from services.notify import StaffNotifier
@@ -44,6 +62,11 @@ _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
 _CANNOT_RESERVE = "Столько сейчас забронировать нельзя"
 _RESERVING = "Заявка уже оформляется"
+_STALE = "Эта карточка устарела. Откройте товар заново через меню ниже."
+_MODEL_GONE = "Эта модель закончилась"
+_MIN_QTY = "Минимум 1 шт"
+# answerCallbackQuery принимает не больше 200 символов.
+_TOAST_LIMIT = 200
 _TELEGRAM_ERRORS = (TelegramBadRequest, TelegramForbiddenError)
 
 
@@ -540,3 +563,272 @@ async def pick_step(
         return
     step.apply(selection, callback_data.value)
     await _show_next(callback, state, selection, items)
+
+
+def _model_stock(items: list[StockItem], model_id: int | None) -> list[StockItem]:
+    """Свободные партии модели. Модель ещё не выбрана — пусто."""
+    if model_id is None:
+        return []
+    return model_items(items, model_id)
+
+
+async def _place_config(
+    message: Message,
+    text: str,
+    photo: str | None,
+    markup: InlineKeyboardMarkup | None,
+    *,
+    fresh: bool,
+) -> Shown:
+    """Новое сообщение или правка текущего. При открытии кадра ещё нет."""
+    screen = ConfigScreen()
+    if fresh:
+        bot = message.bot
+        if bot is None:
+            raise RuntimeError("Сообщение не привязано к боту")
+        return await screen.send(bot, message.chat.id, text, photo, markup)
+    return await screen.show(message, text, photo, markup, None)
+
+
+async def _open_config(
+    message: Message,
+    state: FSMContext,
+    selection: Selection,
+    items: list[StockItem],
+    *,
+    fresh: bool,
+) -> None:
+    """Первая карточка модели. Нет свободных партий — «Пока нет» без кнопок.
+
+    fresh шлёт новое сообщение, иначе карточка встаёт на текущий экран.
+    Версия клавиатуры 1 совпадает с cfg["v"].
+    """
+    spec = _spec(selection, items)
+    fields = list(spec.fields)
+    own = _model_stock(items, selection.model_id)
+    config = initial(own, fields)
+    if config is None:
+        await _place_config(message, empty_text(selection.section), None, None, fresh=fresh)
+        return
+    card = ConfigCard.build(own, fields, config, spec.max_qty)
+    markup = configurator_keyboard(card, 1, back=_has_progress(selection))
+    shown = await _place_config(message, card.text, card.photo, markup, fresh=fresh)
+    await _store_selection(
+        state,
+        selection,
+        cfg={
+            **config.to_state(),
+            "msg_id": shown.message_id,
+            "v": 1,
+            "photo": shown.photo,
+            "busy": False,
+        },
+    )
+
+
+async def _render_config(
+    message: Message,
+    state: FSMContext,
+    data: dict,
+    card: ConfigCard,
+    config: Config,
+    spec: SectionSpec,
+) -> None:
+    """Правит карточку и поднимает версию. В кнопках уже новый v.
+
+    Какой file_id сейчас в сообщении, помнит cfg: из message.photo Telegram
+    возвращает другой id. Потолок раздела уже учтён в card, spec его не пересчитывает.
+    """
+    cfg = data["cfg"]
+    version = cfg["v"] + 1
+    selection = _from_state(data)
+    markup = configurator_keyboard(
+        card,
+        version,
+        back=selection is not None and _has_progress(selection),
+    )
+    shown = await ConfigScreen().show(
+        message,
+        card.text,
+        card.photo,
+        markup,
+        cfg.get("photo"),
+    )
+    await state.update_data(
+        cfg={
+            **config.to_state(),
+            "msg_id": shown.message_id,
+            "v": version,
+            "photo": shown.photo,
+            "busy": False,
+        }
+    )
+
+
+async def _config_guard(callback: CallbackQuery, callback_data: CfgCB, data: dict) -> bool:
+    """Колбэк принимается только с сообщения карточки и с её текущей версии.
+
+    Чужое сообщение теряет кнопки. Старая версия — повторный тап, его гасим молча.
+    """
+    selection = _from_state(data)
+    cfg = data.get("cfg")
+    if selection is None or not isinstance(cfg, dict) or callback.message is None:
+        await callback.answer(_RESTART, show_alert=True)
+        return False
+    if callback.message.message_id != cfg.get("msg_id"):
+        await callback.answer(_STALE, show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+        return False
+    if callback_data.v != cfg.get("v"):
+        await callback.answer()
+        return False
+    return True
+
+
+def _value_text(items: list[StockItem], attr_id: int, value_id: int | None) -> str:
+    """Текст значения, как на кнопке. Нет в партиях — id."""
+    if value_id is None:
+        return ""
+    for item in items:
+        slot = item.values.get(attr_id)
+        if slot is not None and slot[0] == value_id:
+            return display_name(slot[2], fallback="Базовый")
+    return str(value_id)
+
+
+def _switch_notice(
+    changed: tuple[FieldSpec, ...],
+    config: Config,
+    items: list[StockItem],
+) -> str | None:
+    """Подсказка, если вместе с нажатым полем подстроились другие. Иначе её нет."""
+    if not changed:
+        return None
+    parts = [
+        f"{field.name} {_value_text(items, field.attr_id, config.picked.get(field.attr_id))}"
+        for field in changed
+    ]
+    return ("Такого сочетания нет — подобрали: " + ", ".join(parts))[:_TOAST_LIMIT]
+
+
+def _qty_hint(action: str, own: list[StockItem], config: Config, max_qty: int | None) -> str:
+    """Почему количество не сдвинулось: минимум, остаток или потолок заявки."""
+    if action == "dec":
+        return _MIN_QTY
+    free = sum(item.free for item in matched(own, config))
+    if max_qty is None or free < max_qty:
+        return f"В наличии только {free} шт"
+    return f"В одной заявке — до {max_qty} шт"
+
+
+def _config_moved(before: Config, after: Config) -> bool:
+    """Сверка с остатком поменяла штуки или поля."""
+    return before.qty != after.qty or before.picked != after.picked
+
+
+async def _read_config(callback: CallbackQuery, data: dict) -> Config | None:
+    """Комбинация из cfg. Битый снимок — «Начни сначала», колбэк уже не висит."""
+    try:
+        return Config.from_state(data["cfg"])
+    except (TypeError, ValueError):
+        await callback.answer(_RESTART, show_alert=True)
+        return None
+
+
+@router.callback_query(CfgCB.filter(F.action == "attr"))
+async def config_attr(
+    callback: CallbackQuery,
+    callback_data: CfgCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    """Ставит значение поля. Нет такой связки — ближайшая и короткая подсказка."""
+    data = await state.get_data()
+    if not await _config_guard(callback, callback_data, data):
+        return
+    selection = _from_state(data)
+    message = callback.message
+    if selection is None or message is None:
+        return
+    config = await _read_config(callback, data)
+    if config is None:
+        return
+    items = await StockLoader().load(session, selection.section)
+    spec = _spec(selection, items)
+    fields = list(spec.fields)
+    own = model_items(items, config.model_id)
+    if not own:
+        await callback.answer(_MODEL_GONE, show_alert=True)
+        return
+    switched = switch(
+        own,
+        fields,
+        config,
+        callback_data.attr,
+        callback_data.value,
+        spec.max_qty,
+    )
+    if switched is None:
+        await callback.answer(_GONE, show_alert=True)
+        refreshed = refresh(own, fields, config, spec.max_qty)
+        if refreshed is None:
+            return
+        card = ConfigCard.build(own, fields, refreshed.config, spec.max_qty)
+        await _render_config(message, state, data, card, refreshed.config, spec)
+        return
+    card = ConfigCard.build(own, fields, switched.config, spec.max_qty)
+    await _render_config(message, state, data, card, switched.config, spec)
+    notice = _switch_notice(switched.changed, switched.config, own)
+    if notice is None:
+        await callback.answer()
+        return
+    await callback.answer(notice)
+
+
+@router.callback_query(CfgCB.filter(F.action.in_({"inc", "dec"})))
+async def config_qty(
+    callback: CallbackQuery,
+    callback_data: CfgCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    """Плюс или минус после сверки с остатком. Упор в границу карточку не трогает."""
+    data = await state.get_data()
+    if not await _config_guard(callback, callback_data, data):
+        return
+    selection = _from_state(data)
+    message = callback.message
+    if selection is None or message is None:
+        return
+    config = await _read_config(callback, data)
+    if config is None:
+        return
+    items = await StockLoader().load(session, selection.section)
+    spec = _spec(selection, items)
+    fields = list(spec.fields)
+    own = model_items(items, config.model_id)
+    refreshed = refresh(own, fields, config, spec.max_qty)
+    if refreshed is None:
+        await callback.answer(_MODEL_GONE, show_alert=True)
+        return
+    delta = 1 if callback_data.action == "inc" else -1
+    stepped, stuck = step_qty(own, refreshed.config, delta, spec.max_qty)
+    shown_config = refreshed.config if stuck else stepped
+    if stuck and not _config_moved(config, refreshed.config):
+        await callback.answer(_qty_hint(callback_data.action, own, refreshed.config, spec.max_qty))
+        return
+    card = ConfigCard.build(own, fields, shown_config, spec.max_qty)
+    await _render_config(message, state, data, card, shown_config, spec)
+    if stuck:
+        await callback.answer(_qty_hint(callback_data.action, own, refreshed.config, spec.max_qty))
+        return
+    await callback.answer()
+
+
+@router.callback_query(CfgCB.filter(F.action == "noop"))
+async def config_noop(callback: CallbackQuery) -> None:
+    """Подпись количества. Нажатие ничего не меняет."""
+    await callback.answer()

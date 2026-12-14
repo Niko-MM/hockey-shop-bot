@@ -1,12 +1,28 @@
-"""Навигация витрины до выбора модели."""
+"""Навигация витрины до выбора модели и карточка-конфигуратор."""
 
 import pytest
-from aiogram.methods import EditMessageText, SendMessage
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    EditMessageMedia,
+    EditMessageReplyMarkup,
+    EditMessageText,
+    SendMessage,
+    SendPhoto,
+)
 
-from catalog_kit import RecordingBot, callback, fsm, stock, text_message
-from handlers.catalog import go_back, open_section, pick_step
-from keyboards.callbacks import CatalogCB
+from catalog_kit import RecordingBot, callback, fsm, photo_message, stock, text_message
+from handlers.catalog import (
+    _open_config,
+    config_attr,
+    config_qty,
+    go_back,
+    open_section,
+    pick_step,
+)
+from keyboards.callbacks import CatalogCB, CfgCB
 from keyboards.menu import BTN_STICKS
+from services.catalog.selection import Selection
+from services.catalog.stock import StockLoader
 
 pytestmark = pytest.mark.asyncio
 
@@ -99,3 +115,276 @@ async def test_unknown_value_says_gone(shop_session):
     await pick_step(callback(bot, screen, missing.pack()), missing, state, shop_session)
 
     assert bot.alerts() == ["Этого уже нет"]
+
+
+def _cfg_button(markup, title: str) -> CfgCB:
+    for row in markup.inline_keyboard:
+        for button in row:
+            if button.text.removeprefix("✅ ") == title:
+                return CfgCB.unpack(button.callback_data)
+    raise AssertionError(f"{title}: {_labels(markup)}")
+
+
+async def _configured(session, model_id: int):
+    """FSM с выбранной моделью, затем первая карточка."""
+    items = await StockLoader().load(session, "sticks")
+    head = next(item for item in items if item.model_id == model_id)
+    selection = Selection(
+        section="sticks",
+        category_id=head.category_id,
+        brand_id=head.brand_id,
+        model_id=head.model_id,
+    )
+    bot = RecordingBot()
+    state = fsm()
+    await state.set_data(selection.to_state())
+    await _open_config(text_message(bot, BTN_STICKS), state, selection, items, fresh=True)
+    return bot, state
+
+
+def _screen(bot: RecordingBot, cfg: dict):
+    """Сообщение карточки с тем id, который лежит в cfg."""
+    if cfg["photo"]:
+        return photo_message(bot, cfg["photo"], "карточка", message_id=cfg["msg_id"])
+    sent = bot.of(SendMessage)[-1]
+    return text_message(bot, sent.text or "", message_id=cfg["msg_id"])
+
+
+async def _tap(bot, state, session, query: CfgCB, handler) -> None:
+    data = await state.get_data()
+    screen = _screen(bot, data["cfg"])
+    await handler(callback(bot, screen, query.pack()), query, state, session)
+
+
+async def _step_qty(bot, state, session, action: str) -> None:
+    cfg = (await state.get_data())["cfg"]
+    await _tap(bot, state, session, CfgCB(action=action, v=cfg["v"]), config_qty)
+
+
+async def test_open_config_sends_photo_and_stores_version(shop_session):
+    """Фото модели уходит с ценой одной штуки. cfg помнит id сообщения и версию 1."""
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый", "Флекс": "77", "Цвет": "Синий"},
+        2,
+        7000,
+        photos=("AgAC_general",),
+    )
+
+    bot, state = await _configured(shop_session, created["model_id"])
+
+    sent = bot.of(SendPhoto)
+    assert len(sent) == 1
+    assert "Цена: 7 000 ₽" in (sent[0].caption or "")
+    cfg = (await state.get_data())["cfg"]
+    assert cfg["msg_id"] == _SENT_ID
+    assert cfg["v"] == 1
+    assert cfg["busy"] is False
+    assert cfg["photo"] == "AgAC_general"
+
+
+async def test_switch_to_color_photo_edits_same_message(shop_session):
+    """Цвет со своим кадром меняет фото в том же сообщении. Версия становится 2."""
+    white = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый", "Флекс": "70", "Цвет": "Белый"},
+        2,
+        7000,
+        photos=("AgAC_general",),
+    )
+    await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый", "Флекс": "70", "Цвет": "Синий"},
+        2,
+        7000,
+        color_photos=("AgAC_blue",),
+    )
+    bot, state = await _configured(shop_session, white["model_id"])
+    opened = (await state.get_data())["cfg"]
+    sent = bot.of(SendPhoto)[0]
+    assert sent.photo == "AgAC_general"
+
+    query = _cfg_button(sent.reply_markup, "Синий")
+    await _tap(bot, state, shop_session, query, config_attr)
+
+    edited = bot.of(EditMessageMedia)
+    assert len(edited) == 1
+    assert edited[0].message_id == opened["msg_id"]
+    assert edited[0].media.media == "AgAC_blue"
+    cfg = (await state.get_data())["cfg"]
+    assert cfg["v"] == 2
+    assert cfg["msg_id"] == opened["msg_id"]
+    assert cfg["photo"] == "AgAC_blue"
+
+
+async def test_missing_combo_picks_nearest_and_toasts(shop_session):
+    """Триколора при флексе 70 нет. Флекс подстраивается, подсказка говорит «подобрали»."""
+    left = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый", "Флекс": "70", "Цвет": "Синий"},
+        3,
+        7000,
+    )
+    tri = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый", "Флекс": "77", "Цвет": "Триколор"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, left["model_id"])
+    sent = bot.of(SendMessage)[-1]
+
+    await _tap(bot, state, shop_session, _cfg_button(sent.reply_markup, "Триколор"), config_attr)
+
+    answer = bot.of(AnswerCallbackQuery)[-1]
+    assert answer.text == "Такого сочетания нет — подобрали: Флекс 77"
+    assert not answer.show_alert
+    flex_attr, flex_70 = left["values"]["Флекс"]
+    _attr, flex_77 = tri["values"]["Флекс"]
+    color_attr, tricolor = tri["values"]["Цвет"]
+    picked = {attr_id: value_id for attr_id, value_id in (await state.get_data())["cfg"]["picked"]}
+    assert picked[flex_attr] == flex_77
+    assert picked[flex_attr] != flex_70
+    assert picked[color_attr] == tricolor
+
+
+async def test_plus_stops_at_section_limit_or_stock(shop_session):
+    """«+» доходит до потолка клюшек или до остатка. Лишний тап не перерисовывает карточку.
+
+    На одной штуке «−» говорит про минимум и тоже не трогает сообщение.
+    """
+    capped = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        5,
+        7000,
+    )
+    bot, state = await _configured(shop_session, capped["model_id"])
+    assert bot.of(EditMessageText) == []
+
+    await _step_qty(bot, state, shop_session, "dec")
+
+    assert bot.of(EditMessageText) == []
+    assert bot.of(AnswerCallbackQuery)[-1].text == "Минимум 1 шт"
+    assert (await state.get_data())["cfg"]["qty"] == 1
+    for qty in (2, 3):
+        await _step_qty(bot, state, shop_session, "inc")
+        assert (await state.get_data())["cfg"]["qty"] == qty
+    edits = len(bot.of(EditMessageText))
+    await _step_qty(bot, state, shop_session, "inc")
+    assert len(bot.of(EditMessageText)) == edits
+    assert (await state.get_data())["cfg"]["qty"] == 3
+    assert bot.of(AnswerCallbackQuery)[-1].text == "В одной заявке — до 3 шт"
+
+    short = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Fuse",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, short["model_id"])
+    await _step_qty(bot, state, shop_session, "inc")
+    assert (await state.get_data())["cfg"]["qty"] == 2
+    edits = len(bot.of(EditMessageText))
+    await _step_qty(bot, state, shop_session, "inc")
+    assert len(bot.of(EditMessageText)) == edits
+    assert (await state.get_data())["cfg"]["qty"] == 2
+    assert bot.of(AnswerCallbackQuery)[-1].text == "В наличии только 2 шт"
+
+
+async def test_stale_message_alerts_and_old_version_is_quiet(shop_session):
+    """Чужое сообщение — alert и снятые кнопки. Старая версия того же сообщения молчит."""
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, created["model_id"])
+    cfg = (await state.get_data())["cfg"]
+    foreign = text_message(bot, "чужая карточка", message_id=5)
+    stale = CfgCB(action="inc", v=cfg["v"])
+
+    await config_qty(callback(bot, foreign, stale.pack()), stale, state, shop_session)
+
+    assert bot.alerts() == [
+        "Эта карточка устарела. Откройте товар заново через меню ниже."
+    ]
+    cleared = bot.of(EditMessageReplyMarkup)
+    assert len(cleared) == 1
+    assert cleared[0].message_id == foreign.message_id
+    assert cleared[0].reply_markup is None
+    assert (await state.get_data())["cfg"]["v"] == cfg["v"]
+
+    before = len(bot.calls)
+    old = CfgCB(action="inc", v=cfg["v"] - 1)
+    screen = text_message(bot, "карточка", message_id=cfg["msg_id"])
+    await config_qty(callback(bot, screen, old.pack()), old, state, shop_session)
+
+    assert [type(call) for call in bot.calls[before:]] == [AnswerCallbackQuery]
+    assert bot.calls[-1].text is None
+    assert not bot.calls[-1].show_alert
+    assert bot.alerts() == [
+        "Эта карточка устарела. Откройте товар заново через меню ниже."
+    ]
+    assert (await state.get_data())["cfg"]["v"] == cfg["v"]
+
+
+async def test_model_without_photo_stays_text(shop_session):
+    """Без снимка карточка — текст. Смена хвата правит текст и не шлёт фото."""
+    left = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Правый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, left["model_id"])
+    sent = bot.of(SendMessage)[-1]
+    assert "Цена: 7 000 ₽" in (sent.text or "")
+    assert bot.of(SendPhoto) == []
+
+    await _tap(bot, state, shop_session, _cfg_button(sent.reply_markup, "Правый"), config_attr)
+
+    assert bot.of(SendPhoto) == []
+    edited = bot.of(EditMessageText)
+    assert len(edited) == 1
+    assert edited[0].message_id == _SENT_ID
+    assert "Хват: Правый" in (edited[0].text or "")
+    assert (await state.get_data())["cfg"]["v"] == 2
+    assert (await state.get_data())["cfg"]["photo"] is None
