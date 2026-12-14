@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from services.catalog.display import display_name, is_standard, join_visible
 from services.catalog.selection import Selection
 from services.catalog.stock import StockItem
+from utils.money import format_money
 
 # Заголовки разделов. Тот же текст, что на кнопках меню.
 SECTION_TITLES = {
@@ -88,6 +89,14 @@ def _sentence(title: str, ask: str) -> str:
     if not title:
         return ask
     return f"{title}. {ask}"
+
+
+def _model_title(name: str, low: int, high: int) -> str:
+    """«Имя · 7 000 ₽» или «Имя · от 6 500 ₽», если партии расходятся в цене."""
+    money = format_money(low)
+    if low == high:
+        return f"{name} · {money}"
+    return f"{name} · от {money}"
 
 
 class Step(ABC):
@@ -180,7 +189,7 @@ class BrandStep(Step):
 
 
 class ModelStep(Step):
-    """Модель выбранной фирмы."""
+    """Модель выбранной фирмы. На кнопке имя и цена остатка."""
 
     @property
     def key(self) -> str:
@@ -194,8 +203,30 @@ class ModelStep(Step):
         return _sentence(title, "Какая модель?")
 
     def options(self, items: list[StockItem]) -> list[Option]:
-        rows = _group(items, lambda item: (item.model_id, item.model_name))
-        return self._options(rows)
+        """Имя модели и цена свободных партий: сумма или «от» минимума.
+
+        Порядок — имя без учёта регистра, затем id. Цена на порядок не влияет.
+        """
+        bounds: dict[int, tuple[str, int, int]] = {}
+        for item in items:
+            if item.free <= 0:
+                continue
+            name = display_name(
+                item.model_name,
+                fallback=display_name(item.brand_name, "Без названия"),
+            )
+            current = bounds.get(item.model_id)
+            if current is None:
+                bounds[item.model_id] = (name, item.price, item.price)
+                continue
+            kept, low, high = current
+            bounds[item.model_id] = (kept, min(low, item.price), max(high, item.price))
+
+        ranked = sorted(bounds.items(), key=lambda pair: (pair[1][0].casefold(), pair[0]))
+        return [
+            Option(model_id, _model_title(name, low, high))
+            for model_id, (name, low, high) in ranked
+        ]
 
     def is_done(self, selection: Selection) -> bool:
         return selection.model_id is not None

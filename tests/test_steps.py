@@ -54,7 +54,9 @@ def test_options_group_without_quantity():
     assert all(" · " not in option.title for option in brands)
 
     models = ModelStep().options(items[:2])
-    assert [(option.id, option.title) for option in models] == [(10, "JetSpeed")]
+    assert [(option.id, option.title) for option in models] == [
+        (10, "JetSpeed · 15 000 ₽"),
+    ]
 
 
 def test_category_options_follow_position():
@@ -141,8 +143,77 @@ def test_model_with_separator_sorts_by_full_name():
 
     models = ModelStep().options(items)
 
-    assert [option.title for option in models] == ["A · B", "A · Z"]
+    assert [option.title for option in models] == [
+        "A · B · 15 000 ₽",
+        "A · Z · 15 000 ₽",
+    ]
     assert [option.id for option in models] == [2, 1]
+
+
+def test_model_options_show_price_range():
+    """Одна цена, вилка «от» минимума. Партия без остатка в цену не входит.
+
+    «Стандарт» показывает фирму. Порядок — имя, затем id: более дешёвая кнопка не поднимается.
+    """
+    items = [
+        _item(
+            batch_id=1,
+            brand_id=2,
+            brand_name="Bauer",
+            model_id=11,
+            model_name="Flylite",
+            free=1,
+            price=7000,
+        ),
+        _item(
+            batch_id=2,
+            brand_id=2,
+            brand_name="Bauer",
+            model_id=11,
+            model_name="Flylite",
+            free=0,
+            price=3000,
+        ),
+        _item(
+            batch_id=3,
+            brand_id=1,
+            brand_name="CCM",
+            model_id=20,
+            model_name="Fuse",
+            free=2,
+            price=7000,
+        ),
+        _item(
+            batch_id=4,
+            brand_id=1,
+            brand_name="CCM",
+            model_id=20,
+            model_name="Fuse",
+            free=1,
+            price=6500,
+        ),
+        _item(
+            batch_id=5,
+            brand_id=2,
+            brand_name="Bauer",
+            model_id=12,
+            model_name="Стандарт",
+            free=3,
+            price=4000,
+        ),
+        _item(batch_id=6, model_id=8, model_name="Alpha", free=1, price=1000),
+        _item(batch_id=7, model_id=7, model_name="Alpha", free=1, price=9000),
+    ]
+
+    models = ModelStep().options(items)
+
+    assert [(option.id, option.title) for option in models] == [
+        (7, "Alpha · 9 000 ₽"),
+        (8, "Alpha · 1 000 ₽"),
+        (12, "Bauer · 4 000 ₽"),
+        (11, "Flylite · 7 000 ₽"),
+        (20, "Fuse · от 6 500 ₽"),
+    ]
 
 
 def test_apply_marks_step_done():
