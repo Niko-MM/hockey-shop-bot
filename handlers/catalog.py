@@ -6,10 +6,11 @@ Id сообщений текущего альбома лежат в FSM под �
 Карточка-конфигуратор — под ключом cfg: комбинация, сообщение, версия и фото.
 """
 
+import logging
 from dataclasses import dataclass
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto, Message
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +50,7 @@ from services.notify import StaffNotifier
 from services.order_code import order_code
 
 router = Router()
+logger = logging.getLogger(__name__)
 
 _SECTION_BY_BUTTON = {
     BTN_STICKS: "sticks",
@@ -62,12 +64,13 @@ _GONE = "Этого уже нет"
 _RESTART = "Начни сначала"
 _CANNOT_RESERVE = "Столько сейчас забронировать нельзя"
 _RESERVING = "Заявка уже оформляется"
+_CHANGED = "Наличие изменилось — проверьте карточку"
 _STALE = "Эта карточка устарела. Откройте товар заново через меню ниже."
 _MODEL_GONE = "Эта модель закончилась"
 _MIN_QTY = "Минимум 1 шт"
 # answerCallbackQuery принимает не больше 200 символов.
 _TOAST_LIMIT = 200
-_TELEGRAM_ERRORS = (TelegramBadRequest, TelegramForbiddenError)
+_TELEGRAM_ERRORS = (TelegramAPIError,)
 
 
 @dataclass(frozen=True)
@@ -296,7 +299,8 @@ async def _ignore_telegram(call) -> bool:
     """
     try:
         await call
-    except _TELEGRAM_ERRORS:
+    except _TELEGRAM_ERRORS as exc:
+        logger.warning("Сообщение Telegram не ушло: %s", exc)
         return False
     return True
 
@@ -365,28 +369,32 @@ def _reopen_stock(selection: Selection, items: list[StockItem]) -> None:
             return
 
 
-def _staff_text(card: ProductCard, customer: Customer, code: str) -> str:
+def _staff_text(text_body: str, customer: Customer, code: str) -> str:
     buyer = customer.name or "Покупатель"
     nick = f"@{customer.username}" if customer.username else "не указан"
-    return f"Новая бронь {code}\n\nПокупатель: {buyer}\nНик: {nick}\n\n{card.text}"
+    return f"Новая бронь {code}\n\nПокупатель: {buyer}\nНик: {nick}\n\n{text_body}"
 
 
 async def _notify_staff(
     bot: Bot,
     session: AsyncSession,
     created: list[ShopReservation],
-    card: ProductCard,
+    text_body: str,
+    photo: str | None,
     customer: Customer,
     code: str,
 ) -> None:
-    """Карточка владельцу и админам. Общий admin_message_id закрывает всю пачку партий."""
+    """Карточка владельцу и админам. Общий admin_message_id закрывает всю пачку партий.
+
+    Одно фото, если оно есть. Альбом старой карточки сюда не уходит.
+    """
     if not created:
         return
-    text = _staff_text(card, customer, code)
+    text = _staff_text(text_body, customer, code)
     delivered = await StaffNotifier(bot, session).send(
         text,
         reservation_admin_keyboard(created[0].id),
-        photos=card.photo_file_ids,
+        photos=(photo,) if photo else (),
     )
     if not delivered:
         return
@@ -519,8 +527,17 @@ async def confirm_order(
     await session.refresh(customer)
     for row in created:
         await session.refresh(row)
+    first_photo = card.photo_file_ids[:1]
     if await _ignore_telegram(
-        _notify_staff(callback.bot, session, created, card, customer, code)
+        _notify_staff(
+            callback.bot,
+            session,
+            created,
+            card.text,
+            first_photo[0] if first_photo else None,
+            customer,
+            code,
+        )
     ):
         await session.commit()
     await _ignore_telegram(callback.answer())
@@ -854,6 +871,114 @@ async def config_qty(
 async def config_noop(callback: CallbackQuery) -> None:
     """Подпись количества. Нажатие ничего не меняет."""
     await callback.answer()
+
+
+async def _drop_busy(state: FSMContext) -> None:
+    """Снимает «оформляется». Берёт cfg из FSM, чтобы не затереть уже новую карточку."""
+    current = await state.get_data()
+    current_cfg = current.get("cfg")
+    if not isinstance(current_cfg, dict):
+        return
+    await state.update_data(cfg={**current_cfg, "busy": False})
+
+
+@router.callback_query(CfgCB.filter(F.action == "buy"))
+async def config_buy(
+    callback: CallbackQuery,
+    callback_data: CfgCB,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    """Бронь с карточки. Покупатель получает ответ раньше, чем персонал."""
+    data = await state.get_data()
+    if not await _config_guard(callback, callback_data, data):
+        return
+    cfg = data["cfg"]
+    if cfg["busy"]:
+        await callback.answer(_RESERVING, show_alert=True)
+        return
+    selection = _from_state(data)
+    message = callback.message
+    if selection is None or message is None:
+        return
+    # До запроса в базу: повторный тап видит busy и не пишет вторую бронь.
+    await state.update_data(cfg={**cfg, "busy": True})
+    try:
+        config = Config.from_state(cfg)
+        items = await StockLoader().load(session, selection.section)
+        spec = _spec(selection, items)
+        fields = list(spec.fields)
+        own = model_items(items, config.model_id)
+        sw = refresh(own, fields, config, spec.max_qty)
+        if sw is None or sw.changed or sw.config.qty != config.qty:
+            if sw is None:
+                # Свободных партий модели нет: карточку собрать не из чего.
+                await _drop_busy(state)
+            else:
+                refreshed = ConfigCard.build(own, fields, sw.config, spec.max_qty)
+                await _render_config(message, state, data, refreshed, sw.config, spec)
+            await callback.answer(_CHANGED, show_alert=True)
+            return
+        card = ConfigCard.build(own, fields, config, spec.max_qty)
+        selection_full = Selection(
+            section=selection.section,
+            category_id=selection.category_id,
+            brand_id=selection.brand_id,
+            model_id=config.model_id,
+            picked=list(config.picked.items()),
+            qty=config.qty,
+        )
+        service = ReservationService(session)
+        customer = await service.customer_for(callback.from_user)
+        created = [] if customer is None else await service.reserve(selection_full, customer)
+    except Exception:
+        await _drop_busy(state)
+        raise
+    if customer is None or not created:
+        await session.commit()
+        items = await StockLoader().load(session, selection.section)
+        spec = _spec(selection, items)
+        fields = list(spec.fields)
+        own = model_items(items, config.model_id)
+        sw = refresh(own, fields, config, spec.max_qty)
+        limit_now = 0
+        if sw is None:
+            await _drop_busy(state)
+        else:
+            refreshed = ConfigCard.build(own, fields, sw.config, spec.max_qty)
+            limit_now = refreshed.limit
+            await _render_config(message, state, data, refreshed, sw.config, spec)
+        notice = _CANNOT_RESERVE
+        if limit_now > 0:
+            notice = f"{_CANNOT_RESERVE} Сейчас можно взять {limit_now} шт"
+        await callback.answer(notice, show_alert=True)
+        return
+    code = order_code(int(created[0].order_no))
+    await session.commit()
+    await state.clear()
+    await _ignore_telegram(callback.answer())
+    await _ignore_telegram(
+        _edit_html(
+            callback,
+            CheckoutText.accepted_caption(card.summary.splitlines(), code),
+            None,
+        )
+    )
+    await _ignore_telegram(
+        callback.message.answer(CheckoutText.template(code), parse_mode="HTML")
+    )
+    if await _ignore_telegram(
+        _notify_staff(
+            callback.bot,
+            session,
+            created,
+            card.summary,
+            card.photo,
+            customer,
+            code,
+        )
+    ):
+        await session.commit()
 
 
 @router.callback_query(CfgCB.filter(F.action == "back"))

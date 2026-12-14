@@ -1,23 +1,30 @@
 """Навигация витрины до выбора модели и карточка-конфигуратор."""
 
+from decimal import Decimal
+
 import pytest
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
+    EditMessageCaption,
     EditMessageMedia,
     EditMessageReplyMarkup,
     EditMessageText,
     SendMessage,
     SendPhoto,
 )
+from sqlalchemy import select
 
 from catalog_kit import RecordingBot, callback, fsm, photo_message, stock, text_message
-from db.shop_models import ShopBatch
+from config import settings
+from db.shop_models import Customer, ReservationStatus, ShopBatch, ShopReservation
 from handlers.catalog import (
     _has_progress,
     _open_config,
     config_attr,
     config_back,
+    config_buy,
     config_qty,
     go_back,
     open_section,
@@ -25,13 +32,18 @@ from handlers.catalog import (
 )
 from keyboards.callbacks import CatalogCB, CfgCB
 from keyboards.menu import BTN_STICKS
+from repositories.admins import AdminRepository
 from services.catalog.selection import Selection
 from services.catalog.stock import StockLoader
+from services.order_code import order_code
 
 pytestmark = pytest.mark.asyncio
 
 # RecordingBot нумерует исходящие сообщения с 1000.
 _SENT_ID = 1000
+# Покупатель в catalog_kit — чат 7. Персонал — другие id, чтобы отделить рассылку.
+OWNER = 91001
+ADMIN = 91002
 
 
 def _labels(markup) -> list[str]:
@@ -487,3 +499,242 @@ async def test_gone_model_alerts_and_asks_model(shop_session):
     question = bot.of(EditMessageText)[-1]
     assert "Какая модель?" in (question.text or "")
     assert "cfg" not in await state.get_data()
+
+
+def _plain(call) -> str:
+    text = getattr(call, "text", None)
+    if isinstance(text, str):
+        return text
+    caption = getattr(call, "caption", None)
+    return caption if isinstance(caption, str) else ""
+
+
+def _accepted_edit(call) -> bool:
+    return isinstance(call, (EditMessageText, EditMessageCaption)) and "Заявка #" in _plain(call)
+
+
+def _staff_send(call) -> bool:
+    return isinstance(call, (SendMessage, SendPhoto)) and call.chat_id in {OWNER, ADMIN}
+
+
+def _first(calls, predicate) -> int:
+    for index, call in enumerate(calls):
+        if predicate(call):
+            return index
+    raise AssertionError("вызов не найден")
+
+
+async def _owners(session, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "owner_ids", [OWNER])
+    await AdminRepository(session).add(ADMIN, "Админ", "admin", OWNER)
+
+
+async def _stored(session) -> list[ShopReservation]:
+    rows = await session.scalars(select(ShopReservation).order_by(ShopReservation.id))
+    return list(rows.all())
+
+
+async def _buy(bot, state, session) -> None:
+    cfg = (await state.get_data())["cfg"]
+    await _tap(bot, state, session, CfgCB(action="buy", v=cfg["v"]), config_buy)
+
+
+async def _hold(session, batch_id: int, qty: int) -> None:
+    """Чужая waiting-бронь. Свободный остаток партии уменьшается на qty."""
+    customer = Customer(telegram_id=99, name="Другой", username=None)
+    session.add(customer)
+    await session.flush()
+    session.add(
+        ShopReservation(
+            batch_id=batch_id,
+            customer_id=customer.id,
+            quantity=qty,
+            unit_price=Decimal(7000),
+            status=ReservationStatus.WAITING,
+        )
+    )
+    await session.flush()
+
+
+async def test_buy_reserves_batch_before_staff(shop_session, monkeypatch):
+    """Две штуки уходят в waiting. Ответ покупателю раньше любой отправки персоналу."""
+    await _owners(shop_session, monkeypatch)
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, created["model_id"])
+    cfg = (await state.get_data())["cfg"]
+    await state.update_data(cfg={**cfg, "qty": 2})
+
+    await _buy(bot, state, shop_session)
+
+    stored = await _stored(shop_session)
+    assert len(stored) == 1
+    row = stored[0]
+    assert row.status == ReservationStatus.WAITING
+    assert row.batch_id == created["batch_id"]
+    assert row.quantity == 2
+    assert row.order_no is not None
+    buyer = await shop_session.get(Customer, row.customer_id)
+    assert buyer is not None
+    assert buyer.telegram_id == 7
+    answer_at = _first(bot.calls, lambda call: isinstance(call, AnswerCallbackQuery))
+    edit_at = _first(bot.calls, _accepted_edit)
+    template_at = _first(
+        bot.calls,
+        lambda call: isinstance(call, SendMessage) and "<pre>" in _plain(call),
+    )
+    staff_at = _first(bot.calls, _staff_send)
+    assert answer_at < staff_at
+    assert edit_at < staff_at
+    assert template_at < staff_at
+    assert order_code(row.order_no) in _plain(bot.calls[edit_at])
+    assert [call.chat_id for call in bot.calls if _staff_send(call)] == [OWNER, ADMIN]
+    assert await state.get_data() == {}
+
+
+async def test_buy_reaches_admin_when_owner_is_offline(shop_session, monkeypatch):
+    """Сеть владельца недоступна. Покупатель уже получил «принята» и шаблон, админ — карточку."""
+    await _owners(shop_session, monkeypatch)
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        1,
+        7000,
+    )
+    bot, state = await _configured(shop_session, created["model_id"])
+    bot.fail(
+        SendMessage,
+        TelegramNetworkError(
+            method=SendMessage(chat_id=OWNER, text="заявка"),
+            message="timeout",
+        ),
+        when=lambda method: method.chat_id == OWNER,
+    )
+
+    await _buy(bot, state, shop_session)
+
+    assert any("принята" in (call.text or "") for call in bot.of(EditMessageText))
+    templates = [
+        call
+        for call in bot.of(SendMessage)
+        if call.chat_id not in {OWNER, ADMIN} and "<pre>" in _plain(call)
+    ]
+    assert len(templates) == 1
+    admin_cards = [
+        call
+        for call in bot.of(SendMessage)
+        if call.chat_id == ADMIN and "Новая бронь" in _plain(call)
+    ]
+    assert len(admin_cards) == 1
+    stored = await _stored(shop_session)
+    assert len(stored) == 1
+    assert stored[0].admin_chat_id == ADMIN
+    assert await state.get_data() == {}
+
+
+async def test_second_tap_while_busy_does_not_reserve(shop_session, monkeypatch):
+    """Повторный тап по уже идущей заявке только предупреждает."""
+    await _owners(shop_session, monkeypatch)
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, created["model_id"])
+    cfg = (await state.get_data())["cfg"]
+    await state.update_data(cfg={**cfg, "busy": True})
+
+    await _buy(bot, state, shop_session)
+
+    assert bot.alerts() == ["Заявка уже оформляется"]
+    assert await _stored(shop_session) == []
+
+
+async def test_buy_stops_when_another_reservation_took_stock(shop_session, monkeypatch):
+    """До нажатия чужая бронь уменьшила остаток. Новой брони нет, карточка перерисована."""
+    await _owners(shop_session, monkeypatch)
+    created = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, created["model_id"])
+    cfg = (await state.get_data())["cfg"]
+    await state.update_data(cfg={**cfg, "qty": 2})
+    await _hold(shop_session, created["batch_id"], 1)
+    edits = len(bot.of(EditMessageText))
+
+    await _buy(bot, state, shop_session)
+
+    alerts = bot.alerts()
+    assert len(alerts) == 1
+    assert "Наличие изменилось" in alerts[0] or "забронировать нельзя" in alerts[0]
+    assert len(bot.of(EditMessageText)) > edits
+    stored = await _stored(shop_session)
+    assert len(stored) == 1
+    holder = await shop_session.get(Customer, stored[0].customer_id)
+    assert holder is not None
+    assert holder.telegram_id != 7
+
+
+async def test_buy_when_variant_disappears_does_not_reserve(shop_session, monkeypatch):
+    """Выбранного хвата уже нет, второй ещё есть. Брони нет, просим проверить карточку."""
+    await _owners(shop_session, monkeypatch)
+    left = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Левый"},
+        2,
+        7000,
+    )
+    right = await stock(
+        shop_session,
+        "Клюшки",
+        "Bauer",
+        "Flylite",
+        {"Хват": "Правый"},
+        2,
+        7000,
+    )
+    bot, state = await _configured(shop_session, left["model_id"])
+    cfg = (await state.get_data())["cfg"]
+    grip_attr, left_value = left["values"]["Хват"]
+    _grip_attr, right_value = right["values"]["Хват"]
+    picked = {int(attr_id): int(value_id) for attr_id, value_id in cfg["picked"]}
+    if picked[grip_attr] == left_value:
+        gone_id = left["batch_id"]
+        stayed = "Правый"
+    else:
+        assert picked[grip_attr] == right_value
+        gone_id = right["batch_id"]
+        stayed = "Левый"
+    batch = await shop_session.get(ShopBatch, gone_id)
+    assert batch is not None
+    batch.remaining_quantity = 0
+    await shop_session.flush()
+
+    await _buy(bot, state, shop_session)
+
+    assert bot.alerts() == ["Наличие изменилось — проверьте карточку"]
+    assert stayed in (bot.of(EditMessageText)[-1].text or "")
+    assert await _stored(shop_session) == []
