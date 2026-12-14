@@ -113,6 +113,26 @@ async def test_reopen_section_does_not_delete_messages(shop_session):
     assert "album" not in await state.get_data()
 
 
+async def test_old_nav_message_does_not_change_selection(shop_session):
+    """Два открытия раздела: фирма в первом сообщении — alert, выбор второго тот же."""
+    bot, state, _screen, first = await _opened(shop_session)
+    await open_section(text_message(bot, BTN_STICKS, message_id=2), state, shop_session)
+    current = await state.get_data()
+    brand = CatalogCB(step="brand", value=_button_value(first.reply_markup, "Bauer"))
+    old = text_message(bot, first.text or "", message_id=_SENT_ID)
+
+    await pick_step(callback(bot, old, brand.pack()), brand, state, shop_session)
+
+    assert bot.alerts() == ["Это старое сообщение — выберите заново в последнем"]
+    cleared = bot.of(EditMessageReplyMarkup)
+    assert len(cleared) == 1
+    assert cleared[0].message_id == _SENT_ID
+    assert cleared[0].reply_markup is None
+    assert current["nav_msg"] == _SENT_ID + 1
+    assert current["brand_id"] is None
+    assert await state.get_data() == current
+
+
 async def test_pick_brand_asks_model(shop_session):
     """Bauer — вопрос про модель. Подписи кнопок моделей не проверяем."""
     bot, state, screen, sent = await _opened(shop_session)

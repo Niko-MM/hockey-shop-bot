@@ -3,6 +3,7 @@
 Запросов к базе здесь нет. Остаток — StockLoader, шаги — Pipeline,
 карточка — ConfigScreen, удержание — ReservationService, рассылка — StaffNotifier.
 Карточка-конфигуратор — под ключом cfg: комбинация, сообщение, версия и фото.
+Вопрос навигации помнит id сообщения в nav_msg: колбэк со старого выбор не меняет.
 """
 
 import logging
@@ -55,6 +56,7 @@ _CANNOT_RESERVE = "Столько сейчас забронировать нел
 _RESERVING = "Заявка уже оформляется"
 _CHANGED = "Наличие изменилось — проверьте карточку"
 _STALE = "Эта карточка устарела. Откройте товар заново через меню ниже."
+_OLD_NAV = "Это старое сообщение — выберите заново в последнем"
 _MODEL_GONE = "Эта модель закончилась"
 _MIN_QTY = "Минимум 1 шт"
 # answerCallbackQuery принимает не больше 200 символов.
@@ -172,20 +174,24 @@ async def _show_nav(
     Сообщение меню — новый текст. Колбэк правит экран через ConfigScreen:
     кадр карточки заменяется текстом, текущее фото читается из cfg.
     Затем колбэк закрывается. Уже отвеченный (алерт) повторно не роняет экран.
+    Id показанного сообщения пишется в nav_msg: у меню — ответ answer,
+    у колбэка — Shown.message_id.
     """
     if isinstance(target, Message):
-        await target.answer(text, reply_markup=markup)
+        sent = await target.answer(text, reply_markup=markup)
+        await state.update_data(nav_msg=sent.message_id)
         return
     message = target.message
     if isinstance(message, Message):
         data = await state.get_data()
-        await ConfigScreen().show(
+        shown = await ConfigScreen().show(
             message,
             text,
             None,
             markup,
             (data.get("cfg") or {}).get("photo"),
         )
+        await state.update_data(nav_msg=shown.message_id)
     try:
         await target.answer()
     except TelegramBadRequest:
@@ -318,6 +324,23 @@ async def _notify_staff(
     )
 
 
+async def _old_nav(callback: CallbackQuery, data: dict) -> bool:
+    """Старый вопрос не меняет выбор и теряет кнопки.
+
+    nav_msg нет — это не проверка сообщения. Ошибку снятия кнопок глотаем.
+    """
+    nav_msg = data.get("nav_msg")
+    message = callback.message
+    if nav_msg is None or message is None or message.message_id == nav_msg:
+        return False
+    await callback.answer(_OLD_NAV, show_alert=True)
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        pass
+    return True
+
+
 @router.message(F.text.in_(_SECTION_BY_BUTTON))
 async def open_section(message: Message, state: FSMContext, session: AsyncSession) -> None:
     section = _SECTION_BY_BUTTON.get(message.text or "")
@@ -332,7 +355,10 @@ async def open_section(message: Message, state: FSMContext, session: AsyncSessio
 
 @router.callback_query(CatalogCB.filter(F.step == "back"))
 async def go_back(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    selection = _from_state(await state.get_data())
+    data = await state.get_data()
+    if await _old_nav(callback, data):
+        return
+    selection = _from_state(data)
     if selection is None:
         await callback.answer(_RESTART, show_alert=True)
         return
@@ -348,7 +374,10 @@ async def pick_step(
     state: FSMContext,
     session: AsyncSession,
 ) -> None:
-    selection = _from_state(await state.get_data())
+    data = await state.get_data()
+    if await _old_nav(callback, data):
+        return
+    selection = _from_state(data)
     if selection is None:
         await callback.answer(_RESTART, show_alert=True)
         return
