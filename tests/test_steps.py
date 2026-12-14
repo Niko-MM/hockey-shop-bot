@@ -1,7 +1,7 @@
 """Шаги витрины: кнопки без числа штук, флекс идёт числом."""
 
 from services.catalog.selection import Selection
-from services.catalog.steps import AttributeStep, BrandStep, ModelStep, QtyStep
+from services.catalog.steps import AttributeStep, BrandStep, CategoryStep, ModelStep, QtyStep
 from services.catalog.stock import StockItem
 
 
@@ -55,6 +55,40 @@ def test_options_group_without_quantity():
 
     models = ModelStep().options(items[:2])
     assert [(option.id, option.title) for option in models] == [(10, "JetSpeed")]
+
+
+def test_category_options_follow_position():
+    """Позиция витрины важнее алфавита: «Трусы» (0) раньше «Перчатки» (1)."""
+    items = [
+        _item(
+            batch_id=1,
+            category_id=2,
+            category_name="Перчатки",
+            category_position=1,
+            free=1,
+        ),
+        _item(
+            batch_id=2,
+            category_id=1,
+            category_name="Трусы",
+            category_position=0,
+            free=2,
+        ),
+        _item(
+            batch_id=3,
+            category_id=1,
+            category_name="Трусы",
+            category_position=0,
+            free=3,
+        ),
+    ]
+
+    options = CategoryStep().options(items)
+
+    assert [(option.id, option.title) for option in options] == [
+        (1, "Трусы"),
+        (2, "Перчатки"),
+    ]
 
 
 def test_flex_options_sort_as_numbers():

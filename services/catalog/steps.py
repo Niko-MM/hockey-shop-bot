@@ -1,7 +1,7 @@
 """Шаги витрины: вопрос, кнопки и запись выбора.
 
 Один шаг — один вопрос покупателю. На кнопке имя, без числа штук.
-Флекс идёт числом, остальные имена — по алфавиту.
+Категории идут по позиции витрины, флекс — числом, остальные имена — по алфавиту.
 """
 
 from __future__ import annotations
@@ -140,8 +140,20 @@ class CategoryStep(Step):
         return f"{_section_title(selection)}. Что смотрим?"
 
     def options(self, items: list[StockItem]) -> list[Option]:
+        """Свободный остаток, порядок — позиция категории, потом имя."""
         rows = _group(items, lambda item: (item.category_id, item.category_name))
-        return self._options(rows)
+        position: dict[int, int] = {}
+        for item in items:
+            position.setdefault(item.category_id, item.category_position)
+        built = [Option(item_id, name) for item_id, name, _qty in rows]
+        built.sort(
+            key=lambda option: (
+                position[option.id],
+                option.title.casefold(),
+                option.id,
+            )
+        )
+        return built
 
     def is_done(self, selection: Selection) -> bool:
         return selection.category_id is not None
