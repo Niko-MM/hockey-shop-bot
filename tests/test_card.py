@@ -59,6 +59,38 @@ def test_card_lists_fields_price_and_quantity():
     )
 
 
+def test_card_hides_standard_brand_model_and_values():
+    """Фирма «Стандарт» не входит в заголовок. Обе «Стандарт» — имя категории.
+
+    Значение «Стандарт» тоже пропускается. seller_text собран из того же тела.
+    """
+    grip = _item(
+        category_name="Грип-лента и ручки",
+        brand_name="Стандарт",
+        model_name="Силиконовая ручка",
+        values={1: (10, "Цвет", "Стандарт"), 2: (11, "Размер", "M")},
+    )
+    card = ProductCard.from_items([grip], Selection(section="accessories", qty=1))
+
+    assert card.text.splitlines()[0] == "Силиконовая ручка"
+    assert "Размер: M" in card.text
+    assert "Цвет:" not in card.text
+    assert "стандарт" not in card.text.casefold()
+    assert "стандарт" not in card.seller_text.casefold()
+    assert "Силиконовая ручка" in card.seller_text
+
+    both = _item(
+        category_name="Грип-лента и ручки",
+        brand_name="Стандарт",
+        model_name="Стандарт",
+    )
+    hidden = ProductCard.from_items([both], Selection(section="accessories", qty=1))
+
+    assert hidden.text.splitlines()[0] == both.category_name
+    assert "стандарт" not in hidden.text.casefold()
+    assert "стандарт" not in hidden.seller_text.casefold()
+
+
 def test_card_prices_only_selected_qty():
     """В сумму входит столько штук, сколько выбрано, и только с начала списка партий."""
     low = _item(batch_id=1, free=1, price=10000)

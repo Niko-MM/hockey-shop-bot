@@ -7,10 +7,10 @@ from collections.abc import Sequence
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputMediaPhoto
 
+from services.catalog.display import is_standard, join_visible
 from services.catalog.selection import Selection
 from services.catalog.steps import empty_text
 from services.catalog.stock import StockItem
-from services.import_schema import STANDARD
 from utils.money import format_money
 
 
@@ -47,20 +47,19 @@ class ProductCard:
         Сумма считается по порядку списка: сначала ранние партии, пока не наберётся qty.
         Фото — все снимки первой выбранной позиции, у которой они есть.
         Поля — в том порядке, в каком их отдал остаток.
-        Модель и значение «Стандарт» в текст не попадают.
+        «Стандарт» у фирмы, модели и значений в текст не попадает.
+        Пустой заголовок заменяется именем категории.
         """
         chosen = [item for item in items if selection.matches(item)]
         if not chosen:
             return cls(empty_text(selection.section), None, "")
         head = chosen[0]
-        title = head.brand_name
-        if head.model_name != STANDARD:
-            title = f"{head.brand_name} · {head.model_name}"
+        title = join_visible([head.brand_name, head.model_name]) or head.category_name
         lines = [title]
         lines.extend(
             f"{name}: {value}"
             for _value_id, name, value in head.values.values()
-            if value != STANDARD
+            if not is_standard(value)
         )
         lines.append(format_money(_total(chosen, selection.qty)))
         body = "\n".join(lines)
