@@ -4,12 +4,12 @@ from urllib.parse import quote
 
 from config import settings
 from keyboards.callbacks import CatalogCB
-from keyboards.catalog import confirm_keyboard, order_keyboard, seller_keyboard, step_keyboard
+from keyboards.catalog import seller_keyboard, step_keyboard
 from services.catalog.steps import Option
 
 
-def test_step_and_card_keyboards():
-    """Шаг, оформление и назад пакуются в CatalogCB. Ключ поля с двоеточием тоже влезает в 64 байта."""
+def test_step_keyboard():
+    """Шаг и назад пакуются в CatalogCB. Ключ поля с двоеточием тоже влезает в 64 байта."""
     markup = step_keyboard([Option(5, "Bauer · 2"), (7, "CCM · 1")], "brand")
     rows = markup.inline_keyboard
     assert [row[0].text for row in rows] == ["Bauer · 2", "CCM · 1", "« Назад"]
@@ -26,13 +26,6 @@ def test_step_and_card_keyboards():
     worst = CatalogCB(step="attr:999999999999", value=10**18).pack()
     assert len(worst.encode()) < 64
     assert CatalogCB.unpack(worst).step == "attr:999999999999"
-
-    order = order_keyboard()
-    assert [row[0].text for row in order.inline_keyboard] == ["Оформить заявку", "« Назад"]
-    assert CatalogCB.unpack(order.inline_keyboard[0][0].callback_data).step == "checkout"
-    confirm = confirm_keyboard()
-    assert [row[0].text for row in confirm.inline_keyboard] == ["Подтвердить", "« Назад"]
-    assert CatalogCB.unpack(confirm.inline_keyboard[0][0].callback_data).step == "confirm"
 
 
 def test_seller_keyboard_opens_chat_with_text(monkeypatch):

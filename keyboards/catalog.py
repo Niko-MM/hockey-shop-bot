@@ -1,4 +1,4 @@
-"""Кнопки витрины: вопрос, карточка товара, конфигуратор и ссылка продавцу."""
+"""Кнопки витрины: вопрос, конфигуратор и ссылка продавцу."""
 
 import logging
 from urllib.parse import quote
@@ -46,30 +46,6 @@ def step_keyboard(options, step_key: str, back: bool = True) -> InlineKeyboardMa
         )
     if back:
         builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def order_keyboard() -> InlineKeyboardMarkup:
-    """«Оформить заявку» — шаг checkout, «Назад» — шаг back."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text="Оформить заявку",
-        callback_data=CatalogCB(step="checkout").pack(),
-    )
-    builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def confirm_keyboard() -> InlineKeyboardMarkup:
-    """«Подтвердить» — шаг confirm, «Назад» — шаг back."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text="Подтвердить",
-        callback_data=CatalogCB(step="confirm").pack(),
-    )
-    builder.button(text="« Назад", callback_data=CatalogCB(step="back").pack())
     builder.adjust(1)
     return builder.as_markup()
 
