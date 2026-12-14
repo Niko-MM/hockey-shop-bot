@@ -29,6 +29,7 @@ from db.shop_models import (
     VariantValue,
 )
 from repositories.orders import OrdersRepository
+from services.catalog.display import is_standard, join_visible
 
 _USED_KIND = {"player": "Полевая", "goalie": "Вратарская"}
 _USED_GRIP = {"left": "Левый", "right": "Правый"}
@@ -305,7 +306,7 @@ class WriteoffRepository:
         return WriteoffTarget(
             kind="batch",
             key=batch.id,
-            title=f"{category.strip()} · {brand.strip()} · {model.strip()}",
+            title=join_visible([category, brand, model]),
             lines=await self._field_lines(variant_id),
             price=Decimal(batch.sell_price),
             quantity=free,
@@ -323,7 +324,9 @@ class WriteoffRepository:
                 .order_by(CategoryAttribute.position, VariantValue.id)
             )
         ).all()
-        return tuple(f"{name}: {value}" for name, value in rows)
+        return tuple(
+            f"{name}: {value}" for name, value in rows if not is_standard(value)
+        )
 
     async def _batch_photo(self, model_id: int, variant_id: int) -> str | None:
         """Первое фото цвета варианта, иначе первое общее фото модели."""

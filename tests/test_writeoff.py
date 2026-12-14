@@ -312,6 +312,38 @@ async def test_find_batch_with_free_stock(shop_session):
     )
 
 
+async def test_find_batch_hides_standard_brand_and_color(shop_session):
+    """Фирма и цвет «Стандарт» не попадают ни в заголовок, ни в строки."""
+    city = ShopCity(name="Магазин")
+    brand = Brand(name="Стандарт")
+    shop_session.add_all([city, brand])
+    await shop_session.flush()
+    category = await shop_session.scalar(select(Category).where(Category.name == "Клюшки"))
+    assert category is not None
+    grip = await _attribute(shop_session, category.id, "Хват")
+    color = await _attribute(shop_session, category.id, "Цвет")
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Hyperlite")
+    shop_session.add(model)
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=2, signature="standard")
+    await _bind(shop_session, batch.variant_id, grip, "левый")
+    await _bind(shop_session, batch.variant_id, color, "Стандарт")
+
+    target = await WriteoffRepository(shop_session).find(batch.id)
+
+    assert target == WriteoffTarget(
+        kind="batch",
+        key=batch.id,
+        title="Клюшки · Hyperlite",
+        lines=("Хват: левый",),
+        price=Decimal("10000.00"),
+        quantity=2,
+        photo_file_id=None,
+    )
+    assert "Стандарт" not in target.title
+    assert "Цвет: Стандарт" not in target.lines
+
+
 async def test_batch_photo_falls_back_to_general(shop_session):
     city, category, _brand, model, _customer = await _catalog(shop_session)
     color = await _attribute(shop_session, category.id, "Цвет")
