@@ -33,16 +33,34 @@ class CategoryField(Protocol):
 
 
 @dataclass(frozen=True)
+class FieldSpec:
+    """Поле раздела для конфигуратора: id атрибута категории и имя."""
+
+    attr_id: int
+    name: str
+
+
+@dataclass(frozen=True)
 class SectionSpec:
     """Готовый раздел: заголовок, шаги по порядку и потолок количества.
 
     max_qty is None — штук можно взять столько, сколько свободно.
+    fields — те же AttributeStep данными, в том же порядке.
     """
 
     section: str
     title: str
     steps: tuple[Step, ...]
     max_qty: int | None
+    fields: tuple[FieldSpec, ...] = ()
+
+    @property
+    def nav_steps(self) -> tuple[Step, ...]:
+        """Шаги навигации: от начала до ModelStep включительно."""
+        for index, step in enumerate(self.steps):
+            if isinstance(step, ModelStep):
+                return self.steps[: index + 1]
+        return ()
 
 
 def sticks_spec(attributes: Sequence[CategoryField]) -> SectionSpec:
@@ -93,11 +111,17 @@ def _spec(
     *,
     max_qty: int | None,
 ) -> SectionSpec:
+    fields = tuple(
+        FieldSpec(step.attr_id, step.attr_name)
+        for step in steps
+        if isinstance(step, AttributeStep)
+    )
     return SectionSpec(
         section=section,
         title=SECTION_TITLES[section],
         steps=tuple(steps),
         max_qty=max_qty,
+        fields=fields,
     )
 
 

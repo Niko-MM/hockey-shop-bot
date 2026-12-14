@@ -4,7 +4,13 @@ import pytest
 from sqlalchemy import select
 
 from db.shop_models import Category, CategoryAttribute
-from services.catalog.sections import accessories_spec, gear_spec, section_spec, sticks_spec
+from services.catalog.sections import (
+    FieldSpec,
+    accessories_spec,
+    gear_spec,
+    section_spec,
+    sticks_spec,
+)
 from services.catalog.steps import AttributeStep, QtyStep
 
 
@@ -46,6 +52,12 @@ async def test_helmet_steps_are_category_brand_model_size_qty(shop_session):
     qty = spec.steps[-1]
     assert isinstance(qty, QtyStep)
     assert qty.max_qty == 1
+    assert [(field.attr_id, field.name) for field in spec.fields] == [
+        (by_name["Размер"].id, "Размер"),
+        (by_name["Цвет"].id, "Цвет"),
+    ]
+    assert all(isinstance(field, FieldSpec) for field in spec.fields)
+    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
 
 
 @pytest.mark.asyncio
@@ -62,10 +74,18 @@ async def test_gear_fields_follow_category_position(shop_session):
     )
     await shop_session.flush()
 
-    spec = gear_spec(await _attributes(shop_session, "Перчатки"))
+    loaded = await _attributes(shop_session, "Перчатки")
+    spec = gear_spec(loaded)
+    fresh = {attr.name: attr for attr in loaded}
     names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
 
     assert names == ["Цвет", "Размер", "Жёсткость"]
+    assert [(field.attr_id, field.name) for field in spec.fields] == [
+        (fresh["Цвет"].id, "Цвет"),
+        (fresh["Размер"].id, "Размер"),
+        (fresh["Жёсткость"].id, "Жёсткость"),
+    ]
+    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
 
 
 @pytest.mark.asyncio
@@ -79,7 +99,9 @@ async def test_sticks_keep_fixed_attribute_order(shop_session):
     shop_session.add(CategoryAttribute(category_id=sticks.id, name="Лишнее", position=50))
     await shop_session.flush()
 
-    spec = sticks_spec(await _attributes(shop_session, "Клюшки"))
+    loaded = await _attributes(shop_session, "Клюшки")
+    spec = sticks_spec(loaded)
+    by_name = {attr.name: attr for attr in loaded}
     names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
 
     assert spec.section == "sticks"
@@ -87,6 +109,13 @@ async def test_sticks_keep_fixed_attribute_order(shop_session):
     assert spec.max_qty == 3
     assert [step.key for step in spec.steps[:3]] == ["category", "brand", "model"]
     assert names == ["Хват", "Загиб", "Флекс", "Цвет"]
+    assert [(field.attr_id, field.name) for field in spec.fields] == [
+        (by_name["Хват"].id, "Хват"),
+        (by_name["Загиб"].id, "Загиб"),
+        (by_name["Флекс"].id, "Флекс"),
+        (by_name["Цвет"].id, "Цвет"),
+    ]
+    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
     assert spec.steps[-1].key == "qty"
     assert isinstance(spec.steps[-1], QtyStep)
     assert spec.steps[-1].max_qty == 3
@@ -119,6 +148,10 @@ async def test_accessories_steps_are_category_brand_model_color_qty(shop_session
     qty = spec.steps[-1]
     assert isinstance(qty, QtyStep)
     assert qty.max_qty == 5
+    assert [(field.attr_id, field.name) for field in spec.fields] == [
+        (attributes[0].id, "Цвет"),
+    ]
+    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
 
     wired = section_spec("accessories", attributes)
     assert wired.max_qty == 5
@@ -140,7 +173,9 @@ async def test_accessories_fields_follow_category_position(shop_session):
     names = [step.attr_name for step in spec.steps if isinstance(step, AttributeStep)]
 
     assert names == ["Размер", "Цвет", "Жёсткость"]
+    assert [field.name for field in spec.fields] == ["Размер", "Цвет", "Жёсткость"]
     assert [step.key for step in spec.steps[:3]] == ["category", "brand", "model"]
+    assert [step.key for step in spec.nav_steps] == ["category", "brand", "model"]
     assert spec.max_qty == 5
     assert isinstance(spec.steps[-1], QtyStep)
     assert spec.steps[-1].max_qty == 5
