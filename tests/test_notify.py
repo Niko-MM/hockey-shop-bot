@@ -1,5 +1,12 @@
+import logging
+
 import pytest
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from aiogram.methods import SendMessage
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -19,11 +26,21 @@ class _Message:
 
 
 class _Bot:
-    """Бот без сети: запоминает вызовы и может отказать одному чату."""
+    """Бот без сети: запоминает вызовы и может отказать одному чату.
 
-    def __init__(self, blocked: set[int] | None = None, *, bad_photo: bool = False) -> None:
+    errors — исключение send_message для конкретного chat_id.
+    """
+
+    def __init__(
+        self,
+        blocked: set[int] | None = None,
+        *,
+        bad_photo: bool = False,
+        errors: dict[int, Exception] | None = None,
+    ) -> None:
         self.blocked = blocked or set()
         self.bad_photo = bad_photo
+        self.errors = errors or {}
         self.calls: list[tuple[object, ...]] = []
         self._next_id = 100
 
@@ -49,6 +66,9 @@ class _Bot:
 
     async def send_message(self, chat_id: int, text: str, reply_markup=None) -> _Message:
         self.calls.append(("message", chat_id, text, reply_markup))
+        error = self.errors.get(chat_id)
+        if error is not None:
+            raise error
         self._reject_if_blocked(chat_id, text)
         return self._next_message()
 
@@ -136,3 +156,56 @@ async def test_send_bad_album_falls_back_to_text(shop_session, monkeypatch):
     assert delivered == [(OWNER_ID, 101, "text")]
     assert bot.calls[0][0] == "album"
     assert bot.calls[1] == ("message", OWNER_ID, "Карточка", markup)
+
+
+async def _owner_error_still_reaches_admin(shop_session, monkeypatch, caplog, error: Exception):
+    monkeypatch.setattr(settings, "owner_ids", [OWNER_ID])
+    await AdminRepository(shop_session).add(ADMIN_ID, "Админ", "admin", OWNER_ID)
+    bot = _Bot(errors={OWNER_ID: error})
+
+    with caplog.at_level(logging.WARNING, logger="services.notify"):
+        delivered = await StaffNotifier(bot, shop_session).send("Новая заявка")
+
+    assert [call[1] for call in bot.calls] == [OWNER_ID, ADMIN_ID]
+    assert delivered == [(ADMIN_ID, 101, "text")]
+    assert any(
+        record.message == f"Карточка для {OWNER_ID} не доставлена: {error}"
+        for record in caplog.records
+    )
+
+
+async def test_bad_request_on_owner_still_reaches_admin(shop_session, monkeypatch, caplog):
+    await _owner_error_still_reaches_admin(
+        shop_session,
+        monkeypatch,
+        caplog,
+        TelegramBadRequest(
+            method=SendMessage(chat_id=OWNER_ID, text="Новая заявка"),
+            message="chat not found",
+        ),
+    )
+
+
+async def test_network_error_on_owner_still_reaches_admin(shop_session, monkeypatch, caplog):
+    await _owner_error_still_reaches_admin(
+        shop_session,
+        monkeypatch,
+        caplog,
+        TelegramNetworkError(
+            method=SendMessage(chat_id=OWNER_ID, text="Новая заявка"),
+            message="timeout",
+        ),
+    )
+
+
+async def test_retry_after_on_owner_still_reaches_admin(shop_session, monkeypatch, caplog):
+    await _owner_error_still_reaches_admin(
+        shop_session,
+        monkeypatch,
+        caplog,
+        TelegramRetryAfter(
+            method=SendMessage(chat_id=OWNER_ID, text="Новая заявка"),
+            message="flood",
+            retry_after=5,
+        ),
+    )

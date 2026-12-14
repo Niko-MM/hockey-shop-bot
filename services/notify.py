@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup, InputMediaPhoto
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from repositories.admins import AdminRepository
+
+logger = logging.getLogger(__name__)
 
 # Подпись к фото в Telegram — не длиннее 1024, в одном альбоме — не больше 10 фото.
 _CAPTION_LIMIT = 1024
@@ -46,7 +49,7 @@ class StaffNotifier:
     ) -> list[tuple[int, int, str]]:
         """Шлёт текст, одно фото или альбом каждому из recipients.
 
-        Админ без /start отвечает TelegramForbiddenError — его пропускаем.
+        Любой сбой Telegram у одного получателя не мешает остальным.
         TelegramBadRequest на фото или альбоме — тому же получателю уходит текст.
         Возвращает только доставленное: (chat_id, message_id, kind).
         kind — text, photo или album. У альбома с кнопками в списке сообщение с кнопками.
@@ -56,7 +59,8 @@ class StaffNotifier:
         for chat_id in await self.recipients():
             try:
                 message_id, kind = await self._send_one(chat_id, text, markup, file_ids)
-            except TelegramForbiddenError:
+            except TelegramAPIError as exc:
+                logger.warning("Карточка для %s не доставлена: %s", chat_id, exc)
                 continue
             delivered.append((chat_id, message_id, kind))
         return delivered
