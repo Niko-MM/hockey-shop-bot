@@ -646,4 +646,32 @@ async def test_shop_title_skips_standard_model_and_values(shop_session):
     view = (await OrdersRepository(shop_session).waiting())[0]
 
     assert view.title == "Термо · CCM · L"
-    assert view.lines == ("Размер: L", "Цвет: STANDARD")
+    assert view.lines == ("Размер: L",)
+
+
+async def test_shop_title_hides_standard_brand_and_color(shop_session):
+    """Фирма и цвет «Стандарт» не попадают ни в заголовок, ни в строки."""
+    city = ShopCity(name="Магазин")
+    brand = Brand(name="Стандарт")
+    category = Category(name="Грип-лента и ручки", position=20, section="accessories")
+    shop_session.add_all([city, brand, category])
+    await shop_session.flush()
+    color = CategoryAttribute(category_id=category.id, name="Цвет", position=0)
+    model = ProductModel(category_id=category.id, brand_id=brand.id, name="Ручка")
+    customer = Customer(telegram_id=603, name="Максим", username="maxim")
+    shop_session.add_all([color, model, customer])
+    await shop_session.flush()
+    batch = await _batch(shop_session, city, model, remaining=1, signature="grip")
+    await _bind(shop_session, batch.variant_id, color, "Стандарт")
+    reservation = _reserve(batch, customer, 1, 14)
+    shop_session.add(reservation)
+    await shop_session.flush()
+    reservation.order_no = reservation.id
+    await shop_session.flush()
+
+    view = (await OrdersRepository(shop_session).waiting())[0]
+
+    assert view.title == "Грип-лента и ручки · Ручка"
+    assert "Стандарт" not in view.title
+    assert view.lines == ()
+    assert "Цвет: Стандарт" not in view.lines

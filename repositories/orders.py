@@ -31,10 +31,10 @@ from db.shop_models import (
     Variant,
     VariantValue,
 )
+from services.catalog.display import is_standard, join_visible
 
 _USED_KIND = {"player": "Полевая", "goalie": "Вратарская"}
 _USED_GRIP = {"left": "Левый", "right": "Правый"}
-_HIDDEN_VALUES = frozenset({"стандарт", "standard"})
 
 
 @dataclass(frozen=True)
@@ -107,18 +107,9 @@ def _order_key(reservation: ShopReservation) -> int:
     return reservation.id
 
 
-def _is_hidden_value(value: str) -> bool:
-    text = value.strip()
-    return not text or text.casefold() in _HIDDEN_VALUES
-
-
 def _shop_title(category: str, brand: str, model: str, values: list[str]) -> str:
-    """«Категория · Фирма · Модель · значения». Модель и значения «Стандарт» не попадают в заголовок."""
-    parts = [category.strip(), brand]
-    if not _is_hidden_value(model):
-        parts.append(model.strip())
-    parts.extend(value.strip() for value in values if not _is_hidden_value(value))
-    return " · ".join(parts)
+    """«Категория · Фирма · Модель · значения». «Стандарт» не попадает в заголовок."""
+    return join_visible([category, brand, model, *values])
 
 
 def _used_title(stick: UsedStick) -> str:
@@ -272,7 +263,9 @@ class OrdersRepository:
             group.sort(key=lambda item: item[0].id)
             reservation, customer, category, brand, model, model_id, variant_id = group[0]
             attrs = lines.get(variant_id, [])
-            attr_lines = tuple(f"{name}: {value}" for name, value in attrs)
+            attr_lines = tuple(
+                f"{name}: {value}" for name, value in attrs if not is_standard(value)
+            )
             value_id = color_values.get(variant_id)
             photo = color_photos.get((model_id, value_id)) if value_id is not None else None
             views.append(
