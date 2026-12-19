@@ -2,6 +2,7 @@ import asyncio
 import html
 import random
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -95,6 +96,23 @@ _DESCRIPTION_TEMPLATE = (
     "Цена: 2500₽\n"
     "Зона ремонта:"
 )
+_GOALIE_DESCRIPTION_TEMPLATE = (
+    "Фирма:\n"
+    "Загиб:\n"
+    "Длина гитары:\n"
+    "Длина:\n"
+    "Город:\n"
+    "Цена: 4500₽\n"
+    "Зона ремонта:"
+)
+_GOALIE_DEFAULT_PRICE = Decimal("4500")
+
+
+def _description_template(kind: object) -> str:
+    """Трафарет описания: у вратарской свои поля и цена 4500₽."""
+    if kind == KIND_GOALIE:
+        return _GOALIE_DESCRIPTION_TEMPLATE
+    return _DESCRIPTION_TEMPLATE
 
 
 def _choice_keyboard(pairs: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -160,10 +178,14 @@ async def pick_grip(callback: CallbackQuery, callback_data: ShopCB, state: FSMCo
     await state.set_state(UsedStickForm.description)
     await callback.answer()
     if callback.message:
+        kind = (await state.get_data()).get("kind")
         await callback.message.edit_text(
             f"Хват: {GRIP_LABELS[grip]}.\n\nСкопируй трафарет, заполни и пришли сюда."
         )
-        await callback.message.answer("<pre>" + _DESCRIPTION_TEMPLATE + "</pre>", parse_mode="HTML")
+        await callback.message.answer(
+            "<pre>" + _description_template(kind) + "</pre>",
+            parse_mode="HTML",
+        )
 
 
 @router.message(
@@ -384,6 +406,8 @@ async def save_used(callback: CallbackQuery, state: FSMContext) -> None:
     photos = [str(file_id) for file_id in photos[index:] + photos[:index]]
     description = str(description)
     price = price_from_description(description)
+    if price is None and kind == KIND_GOALIE:
+        price = _GOALIE_DEFAULT_PRICE
     async with shop_session_maker() as session:
         stick = await UsedStickRepository(session).create(
             kind=str(kind),
