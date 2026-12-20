@@ -237,6 +237,18 @@ def _migrate_shop_schema(sync_conn) -> None:
             ),
             {"new_id": new_id, "old_no": old_no},
         )
+    # Старые базы хранят категорию как «Трусы»; витрина и импорт теперь ждут «Шорты».
+    has_trusy = sync_conn.execute(
+        text("SELECT 1 FROM categories WHERE name = 'Трусы'")
+    ).first()
+    if has_trusy:
+        has_shorty = sync_conn.execute(
+            text("SELECT 1 FROM categories WHERE name = 'Шорты'")
+        ).first()
+        if not has_shorty:
+            sync_conn.execute(
+                text("UPDATE categories SET name = 'Шорты' WHERE name = 'Трусы'")
+            )
 
 
 async def init_shop_db() -> None:

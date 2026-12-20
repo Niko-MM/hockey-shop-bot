@@ -325,7 +325,7 @@ async def test_photo_prefers_color_then_model(shop_session):
 async def test_batches_carry_category_position(shop_session):
     """Две категории формы с разным position отдают его своим партиям."""
     gloves = await _category(shop_session, "Перчатки")
-    pants = await _category(shop_session, "Трусы")
+    pants = await _category(shop_session, "Шорты")
     gloves.section = "gear"
     pants.section = "gear"
     gloves.position = 4

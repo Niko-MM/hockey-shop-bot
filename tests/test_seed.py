@@ -1,8 +1,9 @@
 """Сид: разделы, системные категории, форма, вратарские."""
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 
+from db.shop_engine import _migrate_shop_schema
 from db.shop_models import Category, CategoryAttribute
 from db.shop_seed import seed_shop_categories
 from services.import_schema import CATEGORY_ALIASES
@@ -13,7 +14,7 @@ _STICK_FIELDS = ["Хват", "Загиб", "Флекс", "Цвет"]
 _GEAR_NAMES = frozenset({
     "Шлемы",
     "Перчатки",
-    "Трусы",
+    "Шорты",
     "Коньки",
     "Термо",
     "Щитки",
@@ -135,3 +136,34 @@ async def test_shown_goalie_stays_visible(shop_session):
 
     assert goalie.is_hidden is False
     assert goalie.section == "gear"
+
+
+async def test_migrate_renames_trusy_to_shorty(shop_session):
+    """Старое имя «Трусы» становится «Шорты», id сохраняется, повтор безопасен."""
+    shorts = await _category(shop_session, "Шорты")
+    old_id = shorts.id
+    # Сид уже создал «Шорты»: возвращаем старое имя, как в базе до переименования.
+    await shop_session.execute(
+        text("UPDATE categories SET name = 'Трусы' WHERE id = :id"),
+        {"id": old_id},
+    )
+    await shop_session.flush()
+    shop_session.expire_all()
+
+    connection = await shop_session.connection()
+    await connection.run_sync(_migrate_shop_schema)
+    shop_session.expire_all()
+
+    renamed = await shop_session.scalar(select(Category).where(Category.name == "Шорты"))
+    assert renamed is not None
+    assert renamed.id == old_id
+    assert await shop_session.scalar(select(Category).where(Category.name == "Трусы")) is None
+    assert (
+        await shop_session.scalar(
+            select(func.count()).select_from(Category).where(Category.name.in_(("Шорты", "Трусы")))
+        )
+        == 1
+    )
+
+    connection = await shop_session.connection()
+    await connection.run_sync(_migrate_shop_schema)

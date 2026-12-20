@@ -124,7 +124,8 @@ def test_gear_row_uses_sheet_category_and_color():
 
 
 def test_canonical_category_aliases_and_plain_name():
-    assert canonical_category("Шорты") == "Трусы"
+    assert canonical_category("Шорты") == "Шорты"
+    assert canonical_category("Трусы") == "Шорты"
     assert canonical_category("ТЕРМОБЕЛЬЁ") == "Термо"
     assert canonical_category("термобелье") == "Термо"
     assert canonical_category("Краги") == "Перчатки"
@@ -157,7 +158,7 @@ def test_gear_alias_and_blank_model_become_standard():
 
     assert shorts == [
         ImportRow(
-            category="Трусы",
+            category="Шорты",
             brand="Bauer",
             model="Стандарт",
             attributes={"Размер": "L", "Цвет": "Стандарт"},
@@ -231,7 +232,7 @@ def test_schema_owns_its_categories():
     assert sticks.owns("Шлемы") is False
 
     assert gear.owns("Шлемы") is True
-    assert gear.owns("Трусы") is True
+    assert gear.owns("Шорты") is True
     assert gear.owns("Гамаши") is True
     assert gear.owns("Клюшки") is False
     assert gear.owns("Аксессуары") is False

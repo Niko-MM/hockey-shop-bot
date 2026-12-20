@@ -22,7 +22,7 @@ _PRICE = "цена продажи"
 
 # Имена листа, которые в каталоге называются иначе. Ключ — normalize_name.
 CATEGORY_ALIASES: dict[str, str] = {
-    normalize_name("шорты"): "Трусы",
+    normalize_name("трусы"): "Шорты",
     normalize_name("термобелье"): "Термо",
     normalize_name("термобельё"): "Термо",
     normalize_name("краги"): "Перчатки",
