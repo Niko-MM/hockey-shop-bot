@@ -15,14 +15,15 @@ class CheckoutText:
 
     @staticmethod
     def accepted_caption(head_lines: Sequence[str], code: str) -> str:
+        title = f"<b>{html.escape(code)} — заполните данные и отправьте менеджеру ⏳</b>"
         instruction = _instruction()
-        title = f"Заявка {html.escape(code)} принята"
-        tail = f"\n\n{instruction}"
-        room = _CAPTION_LIMIT - len(title) - len("\n\n") - len(tail)
+        head = f"{title}\n\n{instruction}"
+        choice = "\n\n——————\n<b>Ваш выбор:</b>\n"
+        room = _CAPTION_LIMIT - len(head) - len(choice)
         body = _clip("\n".join(html.escape(line.strip()) for line in head_lines).strip(), room)
         if body:
-            return f"{title}\n\n{body}{tail}"
-        return f"{title}{tail}"
+            return f"{head}{choice}{body}"
+        return head
 
     @staticmethod
     def template(order_label: str) -> str:
@@ -46,9 +47,11 @@ def _contact() -> str:
 def _instruction() -> str:
     return "\n".join(
         [
-            "👇 <b>Как оформить заказ:</b>",
-            "1. Скопируйте шаблон из следующего сообщения.",
+            "❗️❗️❗️ <b>Заказ ещё не оформлен!</b> Чтобы мы отправили товар:",
+            "1. Нажмите на шаблон в следующем сообщении, чтобы скопировать его.",
             f"2. Заполните свои данные и отправьте менеджеру: {html.escape(_contact())}",
+            "",
+            "⚠️ <b>Важно:</b> товар закреплён за вами на несколько часов. Если не написать менеджеру, бронь сгорит и товар вернётся в продажу.",
         ]
     )
 

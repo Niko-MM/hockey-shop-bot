@@ -671,7 +671,7 @@ def _plain(call) -> str:
 
 
 def _accepted_edit(call) -> bool:
-    return isinstance(call, (EditMessageText, EditMessageCaption)) and "Заявка #" in _plain(call)
+    return isinstance(call, (EditMessageText, EditMessageCaption)) and "заполните данные и отправьте менеджеру" in _plain(call)
 
 
 def _staff_send(call) -> bool:
@@ -784,7 +784,7 @@ async def test_buy_reaches_admin_when_owner_is_offline(shop_session, monkeypatch
 
     await _buy(bot, state, shop_session)
 
-    assert any("принята" in (call.text or "") for call in bot.of(EditMessageText))
+    assert any("Заказ ещё не оформлен" in (call.text or "") for call in bot.of(EditMessageText))
     templates = [
         call
         for call in bot.of(SendMessage)
